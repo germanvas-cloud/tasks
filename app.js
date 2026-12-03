@@ -3,7 +3,8 @@
   'use strict';
 
   var API_URL = 'https://script.google.com/macros/s/AKfycbwbQlNgC1eOh2c5zH09brCKHO-ttNCUhXtAjwKav5PeqZYlVRv0splsT2kFkDr_uVC6/exec';
-  var CACHE_KEY = 'tasks.cache.v1';
+  var CACHE_KEY = 'tasks.cache.v2';
+  var CLAUDE = 'Claude';
   var UI_KEY = 'tasks.ui.v1';
   var COLORS = ['#2f80ed', '#8e5bd8', '#27a170', '#e8912d', '#e5484d', '#1fa2b4', '#c2569b'];
   var ST = { NEW: 'Новая', WORK: 'В работе', WAIT: 'Жду ответа', DONE: 'Готово', CANCEL: 'Отменена' };
@@ -15,8 +16,8 @@
   var inTelegram = !!initData;
 
   var state = {
-    meta: null, tasks: [], tab: 'today', sphere: '', project: '', loaded: false, error: '',
-    updatedAt: 0, collapsedNoDate: true
+    meta: null, tasks: [], agent: null, tab: 'today', sphere: '', project: '', loaded: false, error: '',
+    updatedAt: 0, collapsedNoDate: true, openReports: {}, drafts: {}
   };
   var $ = function (id) { return document.getElementById(id); };
 
@@ -45,7 +46,7 @@
   /* ---------- Кеш ---------- */
   function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function writeJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { } }
-  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, at: state.updatedAt }); }
+  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, at: state.updatedAt }); }
   function saveUi() { writeJSON(UI_KEY, { tab: state.tab, sphere: state.sphere, project: state.project }); }
 
   /* ---------- API ---------- */
@@ -81,6 +82,7 @@
   function findTask(id) { for (var i = 0; i < state.tasks.length; i++) if (state.tasks[i].id === id) return state.tasks[i]; return null; }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function isOpen(t) { return t.status !== ST.DONE && t.status !== ST.CANCEL; }
+  function isClaude(t) { return String(t.executor || '').toLowerCase() === 'claude'; }
   function replaceTask(t) {
     var i = state.tasks.findIndex(function (x) { return x.id === t.id; });
     if (!isOpen(t)) { if (i >= 0) state.tasks.splice(i, 1); return; }
@@ -162,7 +164,8 @@
       return;
     }
     var td = today();
-    var filtered = filterTasks(state.tasks, state.sphere, state.project);
+    if (state.tab === 'claude') { content.innerHTML = (state.error ? '<div class="banner">' + esc(state.error) + '</div>' : '') + renderClaude(); updateCounts(buildViews(filterTasks(state.tasks.filter(function (t) { return !isClaude(t); }), state.sphere, state.project), td, state.meta.spheres).counts); return; }
+    var filtered = filterTasks(state.tasks.filter(function (t) { return !isClaude(t); }), state.sphere, state.project);
     var v = buildViews(filtered, td, state.meta.spheres);
     var html = '';
     if (state.tab === 'today') {
@@ -189,11 +192,117 @@
     updateCounts(v.counts);
   }
 
+
+  /* ---------- Вкладка Claude ---------- */
+  var ST_ORDER = {};
+  ST_ORDER[ST.WORK] = 0; ST_ORDER[ST.WAIT] = 1; ST_ORDER[ST.NEW] = 2;
+  function fmtStamp(s) { var m = String(s || '').match(/^(\d{2})\.(\d{2})\.\d{4}\s+(\d{1,2}:\d{2})/); return m ? m[1] + '.' + m[2] + ' в ' + m[3] : String(s || ''); }
+  function sphereTag(sphere, extra) { return '<span class="tag" style="--c:' + sphereColor(sphere) + '"><span class="dot"></span>' + esc(sphere) + (extra ? ' ' + esc(extra) : '') + '</span>'; }
+  function claudeTaskCard(t) {
+    var td = today(), pills = '';
+    if (t.status === ST.WORK) pills += '<span class="pill blue">в работе</span>';
+    else if (t.status === ST.WAIT) pills += '<span class="pill wait">ждет тебя</span>';
+    else if (t.status === ST.DONE) pills += '<span class="pill green">готово' + (t.closed ? ' ' + esc(dayLabel(t.closed, td).toLowerCase()) : '') + '</span>';
+    else pills += '<span class="pill">в очереди</span>';
+    if (t.deadline && t.status !== ST.DONE) pills += '<span class="pill' + (t.deadline < td ? ' red' : '') + '">' + esc(deadlineShort(t.deadline, td)) + '</span>';
+    var result = t.result ? '<div class="result">' + esc(t.result) + '</div>' : '';
+    return '<div class="card c-task" data-id="' + t.id + '"><div class="card-inner"><div class="card-body">' +
+      '<button class="card-open" data-act="open"><div class="title">' + esc(t.title) + '</div>' +
+      '<div class="meta">' + sphereTag(t.sphere, t.project ? '/ ' + t.project : '') + pills + '<span class="pill ghost">#' + t.id + '</span></div>' + result +
+      '</button></div></div></div>';
+  }
+  function questionCard(q) {
+    var opts = q.options && q.options.length ? '<div class="q-opts">' + q.options.map(function (o, i) {
+      return '<button class="q-opt" data-act="qopt" data-row="' + q.row + '" data-i="' + i + '">' + esc(o) + '</button>'; }).join('') + '</div>' : '';
+    return '<div class="q-card" data-row="' + q.row + '">' +
+      '<div class="meta">' + sphereTag(q.sphere) + (q.taskId ? '<span class="pill ghost">#' + q.taskId + '</span>' : '') + (q.sentAt ? '<span class="q-time">' + esc(fmtStamp(q.sentAt)) + '</span>' : '') + '</div>' +
+      '<div class="q-text">' + esc(q.text) + '</div>' + opts +
+      '<div class="q-reply"><textarea class="input textarea q-input" rows="1" placeholder="Свой ответ" data-row="' + q.row + '">' + esc(state.drafts[q.row] || '') + '</textarea>' +
+      '<button class="q-send" data-act="qsend" data-row="' + q.row + '" aria-label="Отправить"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z" fill="currentColor"/></svg></button></div>' +
+      '</div>';
+  }
+  function settingsCard(list, models) {
+    if (!list.length) return '';
+    return '<div class="section"><div class="section-head"><span>Автопилот</span></div><div class="list ap">' + list.map(function (st) {
+      var seg = models.map(function (m) { return '<button class="seg-btn' + (st.model === m ? ' on' : '') + '" data-act="model" data-sphere="' + esc(st.sphere) + '" data-v="' + esc(m) + '">' + esc(m) + '</button>'; }).join('');
+      return '<div class="ap-row' + (st.active ? '' : ' off') + '">' +
+        '<div class="ap-main"><div class="ap-name">' + sphereTag(st.sphere) + '</div>' +
+        '<div class="ap-sub">' + esc(st.schedule || '') + (st.lastRun ? ' · был ' + esc(fmtStamp(st.lastRun)) : ' · еще не запускался') + '</div>' +
+        (st.lastResult ? '<div class="ap-last">' + esc(st.lastResult) + '</div>' : '') + '</div>' +
+        '<div class="ap-ctl"><button class="switch' + (st.active ? ' on' : '') + '" data-act="active" data-sphere="' + esc(st.sphere) + '" role="switch" aria-checked="' + st.active + '" aria-label="Автопилот"><span></span></button>' +
+        '<div class="seg2">' + seg + '</div></div></div>';
+    }).join('') + '</div><div class="hint">Модель меняется со следующего запуска</div></div>';
+  }
+  function renderClaude() {
+    var ag = state.agent;
+    if (!ag) return '<div class="empty"><b>Автопилот еще не подключен</b>Данные появятся после первого запуска</div>';
+    var sph = state.sphere, inSph = function (x) { return !sph || x.sphere === sph; };
+    var html = '';
+    var qs = (ag.questions || []).filter(inSph);
+    if (qs.length) html += '<div class="section"><div class="section-head red"><span>Ждут твоего ответа</span><span class="n">' + qs.length + '</span></div>' + qs.map(questionCard).join('') + '</div>';
+    var open = state.tasks.filter(function (t) { return isClaude(t) && isOpen(t) && inSph(t); })
+      .sort(function (a, b) { return (ST_ORDER[a.status] || 0) - (ST_ORDER[b.status] || 0) || (a.deadline || '9') .localeCompare(b.deadline || '9') || a.id - b.id; });
+    html += '<div class="section"><div class="section-head"><span>Задачи Claude</span><span class="n">' + open.length + '</span></div>' +
+      (open.length ? '<div class="list">' + open.map(claudeTaskCard).join('') + '</div>' : '<div class="list"><div class="empty small">Очередь пуста. Поручи задачу кнопкой +</div></div>') + '</div>';
+    var done = (ag.tasks || []).filter(function (t) { return t.status === ST.DONE && inSph(t); }).sort(function (a, b) { return (b.closed || '').localeCompare(a.closed || '') || b.id - a.id; });
+    if (done.length) html += '<div class="section"><div class="section-head"><span>Сделано за 2 недели</span><span class="n">' + done.length + '</span></div><div class="list">' + done.map(claudeTaskCard).join('') + '</div></div>';
+    var ans = (ag.answered || []).filter(inSph);
+    if (ans.length) html += '<div class="section"><div class="section-head"><span>Твои ответы, Claude прочитает</span><span class="n">' + ans.length + '</span></div><div class="list">' +
+      ans.map(function (a) { return '<div class="mini-row"><div class="mini-q">' + esc(a.text) + '</div><div class="mini-a">' + esc(a.answer) + '</div></div>'; }).join('') + '</div></div>';
+    var reps = (ag.reports || []).filter(inSph);
+    if (reps.length) html += '<div class="section"><div class="section-head"><span>Сводки запусков</span></div><div class="list">' + reps.map(function (r) {
+      var on = !!state.openReports[r.row];
+      return '<button class="report' + (on ? ' on' : '') + '" data-act="report" data-row="' + r.row + '"><div class="meta">' + sphereTag(r.sphere) + '<span class="q-time">' + esc(fmtStamp(r.sentAt || r.created)) + '</span></div><div class="report-text">' + esc(r.text) + '</div></button>';
+    }).join('') + '</div></div>';
+    html += settingsCard((ag.settings || []).filter(inSph), ag.models || []);
+    html += '<div class="hint center">Поручить из чата: напиши боту «Claude: что сделать»</div>';
+    return html;
+  }
+
+  function answerQuestion(row, text) {
+    var ag = state.agent; if (!ag || !text) return;
+    var q = ag.questions.filter(function (x) { return x.row === row; })[0]; if (!q) return;
+    var snap = clone(ag);
+    ag.questions = ag.questions.filter(function (x) { return x.row !== row; });
+    var a = clone(q); a.answer = text; a.status = 'отвечено'; ag.answered = [a].concat(ag.answered || []);
+    delete state.drafts[row];
+    haptic('success'); render(); saveCache();
+    toast('Ответ передан Claude');
+    api('agentAnswer', { row: row, text: text }).catch(function (err) { state.agent = snap; state.drafts[row] = text; fail(err); });
+  }
+  function changeSettings(sphere, patch) {
+    var ag = state.agent; if (!ag) return;
+    var st = ag.settings.filter(function (x) { return x.sphere === sphere; })[0]; if (!st) return;
+    var snap = clone(st);
+    Object.keys(patch).forEach(function (k) { st[k] = patch[k]; });
+    haptic('select'); render(); saveCache();
+    api('agentSettings', Object.assign({ sphere: sphere }, patch)).then(function (res) { if (res && res.settings) ag.settings = res.settings; render(); saveCache(); })
+      .catch(function (err) { Object.keys(snap).forEach(function (k) { st[k] = snap[k]; }); fail(err); });
+  }
+  function onClaudeClick(e) {
+    var b = e.target.closest('[data-act]'); if (!b) return false;
+    var act = b.dataset.act;
+    if (act === 'qopt') { var q = state.agent.questions.filter(function (x) { return x.row === +b.dataset.row; })[0]; if (q) answerQuestion(q.row, q.options[+b.dataset.i]); return true; }
+    if (act === 'qsend') { var row = +b.dataset.row, inp = document.querySelector('.q-input[data-row="' + row + '"]'); var txt = inp ? inp.value.trim() : ''; if (!txt) { haptic('error'); if (inp) inp.focus(); return true; } answerQuestion(row, txt); return true; }
+    if (act === 'active') { var st = state.agent.settings.filter(function (x) { return x.sphere === b.dataset.sphere; })[0]; if (st) changeSettings(st.sphere, { active: !st.active }); return true; }
+    if (act === 'model') { changeSettings(b.dataset.sphere, { model: b.dataset.v }); return true; }
+    if (act === 'report') { var r = +b.dataset.row; state.openReports[r] = !state.openReports[r]; render(); return true; }
+    if (act === 'open') {
+      var card = b.closest('.card'); var id = card ? +card.dataset.id : 0;
+      var t = findTask(id) || (state.agent.tasks || []).filter(function (x) { return x.id === id; })[0];
+      if (t) openForm('edit', t); return true;
+    }
+    return false;
+  }
+
   function updateCounts(c) {
     $('cnt-today').textContent = c ? c.today || '' : '';
     $('cnt-today').classList.toggle('red', !!(c && c.overdue));
     $('cnt-week').textContent = c ? c.week || '' : '';
     $('cnt-month').textContent = c ? c.month || '' : '';
+    var nq = state.agent && state.agent.questions ? state.agent.questions.length : 0;
+    $('cnt-claude').textContent = nq || '';
+    $('cnt-claude').classList.toggle('badge', nq > 0);
     document.querySelectorAll('.tab').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === state.tab); });
   }
 
@@ -222,7 +331,9 @@
 
   /* ---------- Действия ---------- */
   function optimistic(id, change, method, p, after) {
-    var t = findTask(id); if (!t) return;
+    var t = findTask(id);
+    if (!t) return api(method, p).then(function (res) { if (res && res.task) replaceTask(res.task); render(); saveCache(); if (after) after(res); return res; })
+      .catch(function (err) { fail(err); throw err; });
     var before = clone(t);
     change(t); replaceTask(t); render(); saveCache();
     return api(method, p).then(function (res) {
@@ -326,6 +437,10 @@
     }).join('');
     $('fDeadline').value = form.deadline || '';
     $('fStatus').innerHTML = chipsHtml([ST.NEW, ST.WORK, ST.WAIT, ST.DONE], form.status, 'v');
+    $('fExecutor').innerHTML = chipsHtml([{ value: '', label: 'Я' }, { value: CLAUDE, label: CLAUDE }], form.executor, 'v');
+    $('fExecHint').hidden = form.executor !== CLAUDE;
+    var res = form.mode === 'edit' && form.orig.result;
+    $('fResultWrap').hidden = !res; $('fResult').textContent = res || '';
     var achSphere = state.meta.achievementSphere;
     $('fIprWrap').hidden = form.sphere !== achSphere;
     if (!$('fIpr').options.length || $('fIpr').dataset.v !== String(form.ipr)) { fillIpr($('fIpr'), form.ipr); $('fIpr').dataset.v = String(form.ipr); }
@@ -336,13 +451,13 @@
     if (!state.meta) return;
     var td = today();
     if (mode === 'edit') {
-      form = { mode: mode, id: task.id, sphere: task.sphere, project: task.project, deadline: task.deadline, status: task.status, ipr: task.ipr || '', touched: {}, orig: clone(task) };
+      form = { mode: mode, id: task.id, sphere: task.sphere, project: task.project, deadline: task.deadline, status: task.status, ipr: task.ipr || '', executor: isClaude(task) ? CLAUDE : '', touched: {}, orig: clone(task) };
       $('fTitle').value = task.title; $('fNote').value = task.note || '';
       $('editTitle').textContent = 'Задача'; $('editId').textContent = task.id > 0 ? '#' + task.id : '';
       $('fSave').textContent = 'Сохранить';
     } else {
       var sph = state.sphere || (state.meta.spheres.indexOf('Личное') >= 0 ? 'Личное' : state.meta.spheres[state.meta.spheres.length - 1]);
-      form = { mode: mode, id: null, sphere: sph, project: state.project || '', deadline: state.tab === 'today' ? td : '', status: ST.NEW, ipr: '', touched: {} };
+      form = { mode: mode, id: null, sphere: sph, project: state.project || '', deadline: state.tab === 'today' ? td : '', status: ST.NEW, ipr: '', executor: state.tab === 'claude' ? CLAUDE : '', touched: {} };
       if (state.sphere) form.touched.sphere = true;
       if (state.project) form.touched.project = true;
       $('fQuick').value = ''; $('fTitle').value = ''; $('fNote').value = '';
@@ -365,7 +480,7 @@
     if (form.mode === 'add') return !!($('fQuick').value.trim() || $('fTitle').value.trim() || $('fNote').value.trim());
     var o = form.orig;
     return $('fTitle').value.trim() !== o.title || ($('fNote').value || '') !== (o.note || '') || form.sphere !== o.sphere ||
-      form.project !== o.project || form.deadline !== o.deadline || form.status !== o.status || String(form.ipr) !== String(o.ipr || '');
+      form.project !== o.project || form.deadline !== o.deadline || form.status !== o.status || String(form.ipr) !== String(o.ipr || '') || form.executor !== (isClaude(o) ? CLAUDE : '');
   }
   function closeForm(force) {
     if (!form) return;
@@ -403,12 +518,12 @@
     if (!title) { haptic('error'); toast('Напиши название', { error: true }); $('fTitle').focus(); return; }
     var note = $('fNote').value;
     var f = form;
-    var data = { title: title, sphere: f.sphere, project: projectsOf(f.sphere).indexOf(f.project) >= 0 ? f.project : '', deadline: f.deadline || '', note: note };
+    var data = { title: title, sphere: f.sphere, project: projectsOf(f.sphere).indexOf(f.project) >= 0 ? f.project : '', deadline: f.deadline || '', note: note, executor: f.executor || '' };
     if (f.sphere === state.meta.achievementSphere) data.ipr = String(f.ipr || ''); else data.ipr = f.mode === 'edit' ? (f.orig.ipr || '') : '';
     closeForm(true);
     if (f.mode === 'add') return createTask(data);
     var id = f.id, o = f.orig, p = { id: id };
-    ['title', 'sphere', 'project', 'deadline', 'note', 'ipr'].forEach(function (k) { if (String(data[k] || '') !== String(o[k] || '')) p[k] = data[k]; });
+    ['title', 'sphere', 'project', 'deadline', 'note', 'ipr', 'executor'].forEach(function (k) { if (String(data[k] || '') !== String(o[k] || '')) p[k] = data[k]; });
     if (f.status !== o.status) p.status = f.status;
     if (Object.keys(p).length === 1) return;
     haptic('light');
@@ -431,7 +546,7 @@
     api('create', data).then(function (res) {
       state.tasks = state.tasks.filter(function (x) { return x.id !== tmp.id; });
       replaceTask(res.task); render(); saveCache();
-      toast('Добавил #' + res.task.id + ', ' + res.task.sphere + (res.task.project ? ' / ' + res.task.project : '') + ', ' + deadlineShort(res.task.deadline, today()));
+      toast((isClaude(res.task) ? 'Поручил Claude #' : 'Добавил #') + res.task.id + ', ' + res.task.sphere + (res.task.project ? ' / ' + res.task.project : '') + ', ' + deadlineShort(res.task.deadline, today()));
     }).catch(function (err) {
       state.tasks = state.tasks.filter(function (x) { return x.id !== tmp.id; });
       fail(err);
@@ -499,7 +614,11 @@
       var b = e.target.closest('.tab'); if (!b) return;
       state.tab = b.dataset.tab; haptic('select'); saveUi(); render(); window.scrollTo(0, 0);
     });
+    $('content').addEventListener('input', function (e) {
+      if (e.target.classList.contains('q-input')) { state.drafts[+e.target.dataset.row] = e.target.value; autosize(e.target); }
+    });
     $('content').addEventListener('click', function (e) {
+      if (state.tab === 'claude') { onClaudeClick(e); return; }
       var b = e.target.closest('[data-act]'); if (!b) return;
       var act = b.dataset.act;
       if (act === 'toggleNoDate') { state.collapsedNoDate = !state.collapsedNoDate; render(); return; }
@@ -538,6 +657,10 @@
       var b = e.target.closest('[data-v]'); if (!b) return;
       form.status = b.dataset.v; haptic('select'); renderForm();
     });
+    $('fExecutor').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-v]'); if (!b) return;
+      form.executor = b.dataset.v; haptic('select'); renderForm();
+    });
     $('fIpr').addEventListener('change', function () { form.ipr = this.value; this.dataset.v = this.value; });
     $('achYes').addEventListener('click', saveAchievement);
     $('achNo').addEventListener('click', function () { closeAchievement(); haptic('light'); });
@@ -552,7 +675,7 @@
   /* ---------- Загрузка ---------- */
   function applyBootstrap(data) {
     state.meta = data.meta; state.meta.todayLocal = data.meta.today;
-    state.tasks = data.tasks; state.updatedAt = Date.now(); state.error = ''; state.loaded = true;
+    state.tasks = data.tasks; state.agent = data.agent || null; state.updatedAt = Date.now(); state.error = ''; state.loaded = true;
     if (state.sphere && state.meta.spheres.indexOf(state.sphere) < 0) { state.sphere = ''; state.project = ''; }
   }
   var refreshing = false;
@@ -596,7 +719,7 @@
     }
     var cache = DEMO ? null : readJSON(CACHE_KEY);
     if (cache && cache.meta) {
-      state.meta = cache.meta; state.meta.todayLocal = localToday(); state.tasks = cache.tasks || []; state.updatedAt = cache.at || 0;
+      state.meta = cache.meta; state.meta.todayLocal = localToday(); state.tasks = cache.tasks || []; state.agent = cache.agent || null; state.updatedAt = cache.at || 0;
       render(); handleDeepLink();
     } else render();
     refresh();
@@ -619,13 +742,29 @@
           mk(14, 'Студия', '', 'Найти зал на выходные', 0, { status: 'В работе' }), mk(15, 'Проект Б', '', 'Обновить подборку партнерских ссылок', 1),
           mk(16, 'Работа', 'Внутреннее', 'Запустить новый формат отчета для команды', 2), mk(17, 'Работа', 'Клиент А', 'Созвон по бюджету', 4),
           mk(18, 'Личное', '', 'Записаться к врачу', 9), mk(19, 'Работа', 'Клиент Б', 'Согласовать креативы', null, { status: 'Жду ответа', waitSince: d(-5) }),
-          mk(20, 'Проект Б', '', 'Идеи для канала', null), mk(21, 'Работа', 'Клиент А', 'Закрытие месяца', 16)
-        ], next: 22
+          mk(20, 'Проект Б', '', 'Идеи для канала', null), mk(21, 'Работа', 'Клиент А', 'Закрытие месяца', 16),
+          mk(22, 'Студия', '', 'Перенести таблицу управления в Google Таблицы', 1, { executor: 'Claude', status: 'В работе' }),
+          mk(23, 'Проект Б', '', 'Пакет постов на следующую неделю', 2, { executor: 'Claude' }),
+          mk(24, 'Студия', '', 'Документы для сайта: финальная версия', 6, { executor: 'Claude', status: 'Жду ответа' })
+        ], next: 25
+      };
+      demo.agent = {
+        questions: [
+          { row: 5, sphere: 'Студия', type: 'вопрос', taskId: 24, text: 'Для оферты нужны ФИО и ИНН самозанятого. Вписать сейчас или оставить пустые поля?', options: ['Оставь пустые поля', 'Пришлю в ответе'], status: 'отправлено', sentAt: '03.12.2026 09:14' },
+          { row: 6, sphere: 'Проект Б', type: 'вопрос', taskId: 23, text: 'Пакет на неделю готов: 21 пост, 3 оффера. Одобряешь к загрузке в очередь?', options: ['Одобряю', 'Сначала покажи файл'], status: 'отправлено', sentAt: '03.12.2026 09:41' }
+        ],
+        answered: [{ row: 3, sphere: 'Студия', text: 'Какой зал берем на январь?', answer: 'Первый, если цена до 1500', status: 'отвечено' }],
+        reports: [{ row: 7, sphere: 'Студия', type: 'сводка', text: 'Сделал: расчет залов на январь (файл в папке Финансы).\nДальше: таблица управления в Google.\nЖдет тебя: 1 вопрос по оферте.', sentAt: '03.12.2026 09:20' }],
+        tasks: [mk(30, 'Студия', '', 'Сравнить 3 зала по цене часа', -1, { executor: 'Claude', status: 'Готово', closed: d(-1), result: 'Таблица сравнения: дешевле всего второй зал, 1 200 в час при пакете 10 часов. Файл: Финансы/Залы.xlsx' })],
+        settings: [{ sphere: 'Студия', active: true, model: 'Sonnet', schedule: 'каждый день 9:00 и 17:00', lastRun: '03.12.2026 09:20', lastResult: 'Сделал 1 задачу, 1 вопрос к тебе' }, { sphere: 'Проект Б', active: true, model: 'Opus', schedule: 'каждый день 9:30 и 17:30', lastRun: '', lastResult: '' }],
+        models: ['Sonnet', 'Opus']
       };
     }
     var find = function (id) { return demo.tasks.filter(function (t) { return t.id === id; })[0]; };
     var res;
-    if (method === 'bootstrap') res = { meta: clone(demo.meta), tasks: clone(demo.tasks.filter(isOpen)) };
+    if (method === 'bootstrap') res = { meta: clone(demo.meta), tasks: clone(demo.tasks.filter(isOpen)), agent: clone(demo.agent) };
+    else if (method === 'agentAnswer') { demo.agent.questions = demo.agent.questions.filter(function (q) { return q.row !== p.row; }); res = { ok: true }; }
+    else if (method === 'agentSettings') { demo.agent.settings.forEach(function (st) { if (st.sphere === p.sphere) { if (p.model) st.model = p.model; if (p.active !== undefined) st.active = p.active; } }); res = { settings: clone(demo.agent.settings) }; }
     else if (method === 'create') { var t = Object.assign({ id: demo.next++, created: td, status: 'Новая', waitSince: '', closed: '', achievement: '', source: 'Мини-апп' }, p); demo.tasks.push(t); res = { task: clone(t) }; }
     else {
       var x = find(p.id); if (!x) return Promise.reject(Object.assign(new Error('Задача не найдена'), { code: 400 }));

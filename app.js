@@ -6,7 +6,10 @@
   var CACHE_KEY = 'tasks.cache.v2';
   var CLAUDE = 'Claude';
   var UI_KEY = 'tasks.ui.v1';
-  var COLORS = ['#2f80ed', '#8e5bd8', '#27a170', '#e8912d', '#e5484d', '#1fa2b4', '#c2569b'];
+  var COLORS = ['#7FA7C9', '#A58FD0', '#4CB782', '#E8A33D', '#5FB3B3', '#C98BB9', '#F06A6E'];
+  var DONE_KEY = 'tasks.done.v1';
+  var WIP_LIMIT = 5;
+  var TAB_TITLES = { today: 'Сегодня', plan: 'План', board: 'Доска', claude: 'Claude' };
   var ST = { NEW: 'Новая', WORK: 'В работе', WAIT: 'Жду ответа', DONE: 'Готово', CANCEL: 'Отменена' };
 
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -16,8 +19,8 @@
   var inTelegram = !!initData;
 
   var state = {
-    meta: null, tasks: [], agent: null, tab: 'today', sphere: '', project: '', loaded: false, error: '',
-    updatedAt: 0, collapsedNoDate: true, openReports: {}, drafts: {}
+    meta: null, tasks: [], agent: null, tab: 'today', plan: 'week', boardCol: 0, theme: 'dark', sel: 0, sphere: '', project: '', loaded: false, error: '',
+    updatedAt: 0, collapsedNoDate: true, openReports: {}, drafts: {}, doneLocal: []
   };
   var $ = function (id) { return document.getElementById(id); };
 
@@ -35,19 +38,48 @@
     try {
       tg.ready(); tg.expand();
       if (tg.disableVerticalSwipes) tg.disableVerticalSwipes();
-      if (tg.setHeaderColor) tg.setHeaderColor('secondary_bg_color');
-      if (tg.setBackgroundColor) tg.setBackgroundColor('secondary_bg_color');
+      applyTgColors();
       if (inTelegram) document.documentElement.classList.add('tg');
-      var applyScheme = function () { document.documentElement.classList.toggle('tg-dark', tg.colorScheme === 'dark'); };
-      applyScheme(); tg.onEvent('themeChanged', applyScheme);
+      var desk = /^(tdesktop|macos|weba|webk|web|unigram)$/.test(tg.platform || '');
+      if (desk && tg.requestFullscreen && tg.isVersionAtLeast && tg.isVersionAtLeast('8.0')) {
+        $('btnFull').hidden = false;
+        tg.onEvent('fullscreenChanged', function () { $('btnFull').hidden = !!tg.isFullscreen; });
+      }
     } catch (e) { }
   }
+
+  function themeColors() { return state.theme === 'light' ? { bg: '#F0F5F7', bar: '#E6EEF2' } : { bg: '#101820', bar: '#0D141B' }; }
+  function applyTgColors() {
+    if (!tg) return;
+    var c = themeColors();
+    try { if (tg.setHeaderColor) tg.setHeaderColor(c.bg); if (tg.setBackgroundColor) tg.setBackgroundColor(c.bg); if (tg.setBottomBarColor) tg.setBottomBarColor(c.bar); } catch (e) { }
+  }
+  function applyTheme() {
+    document.documentElement.classList.toggle('light', state.theme === 'light');
+    document.documentElement.classList.toggle('dark', state.theme !== 'light');
+    var meta = document.querySelector('meta[name="theme-color"]'); if (meta) meta.content = themeColors().bg;
+    $('sideTheme').textContent = state.theme === 'light' ? 'Темная тема' : 'Светлая тема';
+    applyTgColors();
+  }
+  function toggleTheme() { state.theme = state.theme === 'light' ? 'dark' : 'light'; applyTheme(); saveUi(); haptic('select'); }
 
   /* ---------- Кеш ---------- */
   function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function writeJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { } }
   function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, at: state.updatedAt }); }
-  function saveUi() { writeJSON(UI_KEY, { tab: state.tab, sphere: state.sphere, project: state.project }); }
+  function saveUi() { writeJSON(UI_KEY, { tab: state.tab, plan: state.plan, boardCol: state.boardCol, theme: state.theme, sphere: state.sphere, project: state.project }); }
+  /* Закрытые задачи для колонки "Готово" (API отдает только открытые, поэтому помним закрытые здесь 7 дней) */
+  function loadDoneLocal() {
+    var lim = ymdAdd(localToday(), -7);
+    state.doneLocal = (DEMO ? [] : readJSON(DONE_KEY) || []).filter(function (t) { return t && t.closed && t.closed >= lim; });
+  }
+  function rememberDone(t) {
+    if (!t || t.id < 0) return;
+    var x = clone(t); x.status = ST.DONE; x.closed = x.closed || today();
+    state.doneLocal = [x].concat(state.doneLocal.filter(function (d) { return d.id !== t.id; })).slice(0, 60);
+    if (!DEMO) writeJSON(DONE_KEY, state.doneLocal);
+  }
+  function forgetDone(id) { state.doneLocal = state.doneLocal.filter(function (d) { return d.id !== id; }); if (!DEMO) writeJSON(DONE_KEY, state.doneLocal); }
 
   /* ---------- API ---------- */
   function api(method, p) {
@@ -98,6 +130,12 @@
       html += '<button class="chip' + (state.sphere === s ? ' active' : '') + '" data-sphere="' + esc(s) + '" style="--c:' + sphereColor(s) + '"><span class="dot"></span>' + esc(s) + '</button>';
     });
     $('sphereChips').innerHTML = html;
+    var mine = state.tasks.filter(function (t) { return isOpen(t) && !isClaude(t); });
+    var cnt = function (s) { return mine.filter(function (t) { return !s || t.sphere === s; }).length; };
+    $('sideSpheres').innerHTML = '<button class="nav-item' + (!state.sphere ? ' active' : '') + '" data-sphere=""><span class="lbl">Все сферы</span><span class="nav-n">' + (state.meta ? cnt('') : '') + '</span></button>' +
+      spheres.map(function (s) {
+        return '<button class="nav-item' + (state.sphere === s ? ' active' : '') + '" data-sphere="' + esc(s) + '" style="--c:' + sphereColor(s) + '"><span class="lbl"><span class="dot"></span>' + esc(s) + '</span><span class="nav-n">' + cnt(s) + '</span></button>';
+      }).join('');
     var projects = state.sphere ? projectsOf(state.sphere) : [];
     var pc = $('projectChips');
     pc.hidden = !projects.length;
@@ -123,7 +161,8 @@
     var label = t.sphere + (t.project ? ' / ' + t.project : '');
     var waitBtn = t.status === ST.WAIT ? '<button class="act" data-act="work">В работу</button>' : '<button class="act" data-act="wait">Жду ответа</button>';
     var pending = t.id < 0 ? ' pending' : '';
-    return '<div class="card' + pending + '" data-id="' + t.id + '">' +
+    var sel = state.sel === t.id ? ' sel' : '';
+    return '<div class="card' + pending + sel + '" data-id="' + t.id + '">' +
       '<div class="card-bg"><span>Готово</span><span>Завтра</span></div>' +
       '<div class="card-inner">' +
         '<button class="check" data-act="done" aria-label="Готово">' + CHECK_ICO + '</button>' +
@@ -155,8 +194,17 @@
       '<div class="section"><div class="section-head"><span class="sk" style="width:70px;height:12px;display:block"></span></div><div class="list">' + card + card + '</div></div>';
   }
 
+  var WD_FULL = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
+  var MONTH_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+  function renderHead() {
+    var td = today(), p = td.split('-');
+    $('headDate').textContent = WD_FULL[ymdWeekday(td)] + ', ' + (+p[2]) + ' ' + MONTH_GEN[+p[1] - 1] + (state.sphere ? ' · ' + state.sphere : '');
+    $('headTitle').textContent = TAB_TITLES[state.tab] || 'Задачи';
+    $('content').classList.toggle('wide', state.tab === 'board');
+  }
+
   function render() {
-    renderChips();
+    renderChips(); renderHead();
     var content = $('content');
     if (!state.meta) {
       content.innerHTML = state.error ? '<div class="empty"><b>Не удалось загрузить</b>' + esc(state.error) + '</div>' : skeleton();
@@ -164,24 +212,31 @@
       return;
     }
     var td = today();
-    if (state.tab === 'claude') { content.innerHTML = (state.error ? '<div class="banner">' + esc(state.error) + '</div>' : '') + renderClaude(); updateCounts(buildViews(filterTasks(state.tasks.filter(function (t) { return !isClaude(t); }), state.sphere, state.project), td, state.meta.spheres).counts); return; }
     var filtered = filterTasks(state.tasks.filter(function (t) { return !isClaude(t); }), state.sphere, state.project);
     var v = buildViews(filtered, td, state.meta.spheres);
     var html = '';
-    if (state.tab === 'today') {
+    if (state.tab === 'claude') {
+      html = renderClaude();
+    } else if (state.tab === 'board') {
+      html = renderBoard(filtered);
+    } else if (state.tab === 'today') {
       html += section('Просрочено', v.today.overdue, 'overdue', { red: true });
       html += section('На сегодня', v.today.today, 'today');
-      html += section('Жду ответа 3+ дней', v.today.waiting, 'wait', { compact: true });
+      html += section('Жду ответа 3+ дней', v.today.waiting, 'wait');
       if (!v.today.overdue.length && !v.today.today.length && !v.today.waiting.length) {
         var next = v.week.days.filter(function (d) { return d.ymd > td; })[0];
         html = '<div class="empty"><b>На сегодня все</b>' + (next ? 'Ближайшее: ' + esc(next.label) + ', ' + next.tasks.length + ' ' + plural(next.tasks.length, 'задача', 'задачи', 'задач') : 'Ближайших задач нет') + '</div>';
       }
-    } else if (state.tab === 'week') {
-      v.week.days.forEach(function (d) { html += section(d.label, d.tasks, 'week'); });
-      if (!v.week.days.length) html = '<div class="empty"><b>Неделя свободна</b>Задач на 7 дней нет</div>';
     } else {
-      v.month.weeks.forEach(function (w) { html += section(w.label, w.tasks, 'month', { range: /неделя/.test(w.label) ? w.range : '' }); });
-      if (!v.month.weeks.length) html += '<div class="empty"><b>Месяц свободен</b>Задач на 30 дней нет</div>';
+      html += '<div class="plan-bar"><div class="seg2"><button class="seg-btn' + (state.plan === 'week' ? ' on' : '') + '" data-act="plan" data-v="week">Неделя · ' + v.counts.week + '</button>' +
+        '<button class="seg-btn' + (state.plan === 'month' ? ' on' : '') + '" data-act="plan" data-v="month">Месяц · ' + v.counts.month + '</button></div></div>';
+      if (state.plan === 'week') {
+        v.week.days.forEach(function (d) { html += section(d.label, d.tasks, 'week'); });
+        if (!v.week.days.length) html += '<div class="empty"><b>Неделя свободна</b>Задач на 7 дней нет</div>';
+      } else {
+        v.month.weeks.forEach(function (w) { html += section(w.label, w.tasks, 'month', { range: /неделя/.test(w.label) ? w.range : '' }); });
+        if (!v.month.weeks.length) html += '<div class="empty"><b>Месяц свободен</b>Задач на 30 дней нет</div>';
+      }
       if (v.month.noDate.length) {
         html += '<div class="section"><button class="section-head collapse-btn" data-act="toggleNoDate" aria-expanded="' + !state.collapsedNoDate + '"><span>Без срока<span class="chev">›</span></span><span class="n">' + v.month.noDate.length + '</span></button>' +
           (state.collapsedNoDate ? '' : '<div class="list">' + v.month.noDate.map(function (t) { return cardHtml(t, 'nodate'); }).join('') + '</div>') + '</div>';
@@ -189,9 +244,132 @@
     }
     if (state.error) html = '<div class="banner">' + esc(state.error) + '</div>' + html;
     content.innerHTML = html;
-    updateCounts(v.counts);
+    updateCounts(v.counts, filtered);
+    if (state.tab === 'board') afterBoardRender();
+    boardDragId = 0;
   }
 
+  /* ---------- Доска ---------- */
+  var boardDragId = 0;
+  var BOARD = [ST.NEW, ST.WORK, ST.WAIT, ST.DONE];
+  var BOARD_NAMES = {}; BOARD_NAMES[ST.NEW] = 'Новые'; BOARD_NAMES[ST.WORK] = 'В работе'; BOARD_NAMES[ST.WAIT] = 'Жду ответа'; BOARD_NAMES[ST.DONE] = 'Готово';
+  function boardColumns(filtered) {
+    var cols = {}; BOARD.forEach(function (s) { cols[s] = []; });
+    filtered.forEach(function (t) { (cols[t.status] || cols[ST.NEW]).push(t); });
+    var byDl = function (a, b) { return (a.deadline || '9999') < (b.deadline || '9999') ? -1 : (a.deadline || '9999') > (b.deadline || '9999') ? 1 : a.id - b.id; };
+    [ST.NEW, ST.WORK].forEach(function (s) { cols[s].sort(byDl); });
+    cols[ST.WAIT].sort(function (a, b) { return (a.waitSince || '9') < (b.waitSince || '9') ? -1 : 1; });
+    var openIds = {}; state.tasks.forEach(function (t) { openIds[t.id] = 1; });
+    cols[ST.DONE] = state.doneLocal.filter(function (t) { return !openIds[t.id] && !isClaude(t) && (!state.sphere || t.sphere === state.sphere) && (!state.project || t.project === state.project); })
+      .sort(function (a, b) { return (b.closed || '').localeCompare(a.closed || '') || b.id - a.id; });
+    return cols;
+  }
+  function kcardHtml(t) {
+    var td = today(), pills = '';
+    if (t.status === ST.DONE) pills = t.closed ? '<span>закрыто ' + esc(dayLabel(t.closed, td).split(',')[0].toLowerCase()) + '</span>' : '';
+    else {
+      if (t.deadline) pills += '<span class="pill' + (t.deadline < td ? ' red' : '') + '">' + esc(t.deadline < td ? 'просрочено ' + ymdDiff(t.deadline, td) + ' дн.' : dayLabel(t.deadline, td).split(',')[0].toLowerCase()) + '</span>';
+      if (t.status === ST.WAIT) { var wd = t.waitSince ? ymdDiff(t.waitSince, td) : 0; pills += '<span class="pill wait">' + (wd > 0 ? 'жду ' + wd + ' дн.' : 'жду') + '</span>'; }
+    }
+    var label = t.sphere + (t.project ? ' / ' + t.project : '');
+    return '<button class="kcard' + (state.sel === t.id ? ' sel' : '') + (t.id < 0 ? ' pending' : '') + '" data-id="' + t.id + '" draggable="' + (t.id > 0 && !isPhone()) + '">' +
+      '<div class="title">' + esc(t.title) + (t.note ? NOTE_ICO : '') + '</div>' +
+      '<div class="meta"><span class="tag" style="--c:' + sphereColor(t.sphere) + '"><span class="dot"></span>' + esc(label) + '</span>' + pills + '</div></button>';
+  }
+  function renderBoard(filtered) {
+    var cols = boardColumns(filtered);
+    var seg = '<div class="board-seg">' + BOARD.map(function (s, i) {
+      return '<button class="chip' + (state.boardCol === i ? ' active' : '') + '" data-act="bcol" data-i="' + i + '">' + BOARD_NAMES[s] + ' <span class="n">' + cols[s].length + '</span></button>';
+    }).join('') + '</div>';
+    var html = seg + '<div class="board" id="board">' + BOARD.map(function (s, i) {
+      var list = cols[s], over = s === ST.WORK && list.length > WIP_LIMIT;
+      var n = s === ST.WORK ? list.length + ' / ' + WIP_LIMIT : s === ST.DONE ? 'за 7 дней · ' + list.length : String(list.length);
+      var body = list.map(kcardHtml).join('');
+      if (s === ST.DONE && !list.length) body = '<div class="col-hint">Перетащи сюда, чтобы закрыть</div>';
+      var add = s === ST.DONE ? '' : '<button class="col-add" data-act="coladd" data-st="' + esc(s) + '">+ Задача</button>';
+      return '<section class="col' + (over ? ' over' : '') + (s === ST.DONE ? ' done' : '') + '" data-st="' + esc(s) + '" data-i="' + i + '">' +
+        '<div class="col-head"><b>' + BOARD_NAMES[s] + '</b><span class="n">' + n + '</span></div>' +
+        '<div class="col-list">' + body + '</div>' + add + '</section>';
+    }).join('') + '</div>' +
+      '<div class="board-note">Листай колонки свайпом. Долгое нажатие на карточку: перенести в другую колонку.</div>';
+    return html;
+  }
+  function afterBoardRender() {
+    var b = $('board'); if (!b) return;
+    if (isPhone()) { b.scrollLeft = state.boardCol * colStep(b); }
+  }
+  function colStep(b) { var c = b.querySelector('.col'); return c ? c.offsetWidth + 12 : b.clientWidth; }
+  function isPhone() { return !window.matchMedia('(min-width: 900px)').matches; }
+  function setStatus(id, status) {
+    var t = findTask(id);
+    if (!t) { // из колонки "Готово"
+      var d = state.doneLocal.filter(function (x) { return x.id === id; })[0];
+      if (!d || status === ST.DONE) return;
+      actRestore(id, status, d); toast('#' + id + ': ' + BOARD_NAMES[status].toLowerCase()); return;
+    }
+    if (t.status === status || id < 0) return;
+    if (status === ST.DONE) { actDone(id); return; }
+    haptic('light');
+    var td = today();
+    optimistic(id, function (x) { x.status = status; if (status === ST.WAIT) x.waitSince = td; }, 'setStatus', { id: id, status: status }).catch(function () { });
+    var wip = state.tasks.filter(function (x) { return x.status === ST.WORK && !isClaude(x); }).length;
+    toast('#' + id + ': ' + BOARD_NAMES[status].toLowerCase() + (status === ST.WORK && wip > WIP_LIMIT ? '. В работе уже ' + wip + ', лимит ' + WIP_LIMIT : ''));
+  }
+  function setupBoard() {
+    var content = $('content');
+    content.addEventListener('dragstart', function (e) {
+      var c = e.target.closest && e.target.closest('.kcard'); if (!c || +c.dataset.id < 0) return;
+      boardDragId = +c.dataset.id; c.classList.add('dragging');
+      try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(boardDragId)); } catch (er) { }
+    });
+    content.addEventListener('dragend', function () {
+      boardDragId = 0; document.querySelectorAll('.kcard.dragging').forEach(function (x) { x.classList.remove('dragging'); });
+      document.querySelectorAll('.col.drop').forEach(function (x) { x.classList.remove('drop'); });
+    });
+    content.addEventListener('dragover', function (e) {
+      if (!boardDragId) return; var col = e.target.closest('.col'); if (!col) return;
+      e.preventDefault();
+      document.querySelectorAll('.col.drop').forEach(function (x) { if (x !== col) x.classList.remove('drop'); });
+      col.classList.add('drop');
+    });
+    content.addEventListener('drop', function (e) {
+      var col = e.target.closest('.col'); if (!col || !boardDragId) return;
+      e.preventDefault(); var id = boardDragId; boardDragId = 0; col.classList.remove('drop');
+      setStatus(id, col.dataset.st);
+    });
+    // Телефон: свайп колонок и долгое нажатие
+    content.addEventListener('scroll', function (e) {
+      if (e.target.id !== 'board' || !isPhone()) return;
+      var b = e.target, i = Math.round(b.scrollLeft / colStep(b));
+      if (i !== state.boardCol && i >= 0 && i < BOARD.length) {
+        state.boardCol = i; saveUi();
+        document.querySelectorAll('.board-seg .chip').forEach(function (c, k) { c.classList.toggle('active', k === i); });
+      }
+    }, true);
+    var lpTimer = null, lpCard = null, sx = 0, sy = 0;
+    content.addEventListener('touchstart', function (e) {
+      var c = e.target.closest('.kcard'); if (!c || +c.dataset.id < 0) return;
+      lpCard = c; sx = e.touches[0].clientX; sy = e.touches[0].clientY; c.classList.add('press');
+      lpTimer = setTimeout(function () { lpTimer = null; c.classList.remove('press'); c.dataset.lp = '1'; haptic('medium'); openStatusSheet(+c.dataset.id); }, 480);
+    }, { passive: true });
+    var cancelLp = function () { if (lpTimer) clearTimeout(lpTimer); lpTimer = null; if (lpCard) lpCard.classList.remove('press'); lpCard = null; };
+    content.addEventListener('touchmove', function (e) { if (lpCard && (Math.abs(e.touches[0].clientX - sx) > 8 || Math.abs(e.touches[0].clientY - sy) > 8)) cancelLp(); }, { passive: true });
+    content.addEventListener('touchend', function (e) {
+      if (lpCard && lpCard.dataset.lp) { e.preventDefault(); var c = lpCard; setTimeout(function () { delete c.dataset.lp; }, 400); }
+      cancelLp();
+    });
+    content.addEventListener('touchcancel', cancelLp);
+    content.addEventListener('contextmenu', function (e) { if (e.target.closest('.kcard') && isPhone()) e.preventDefault(); });
+  }
+  var stId = 0, stOpenedAt = 0;
+  function openStatusSheet(id) {
+    var t = findTask(id) || state.doneLocal.filter(function (x) { return x.id === id; })[0]; if (!t) return;
+    stId = id;
+    $('stHead').textContent = t.title.length > 60 ? t.title.slice(0, 58) + '…' : t.title;
+    $('stList').innerHTML = BOARD.map(function (s) { return '<button class="st-opt' + (t.status === s ? ' on' : '') + '" data-st="' + esc(s) + '"><span>' + BOARD_NAMES[s] + '</span><span>' + (t.status === s ? 'сейчас' : '') + '</span></button>'; }).join('');
+    $('stSheet').hidden = false; $('stBackdrop').hidden = false; stOpenedAt = Date.now();
+  }
+  function closeStatusSheet() { $('stSheet').hidden = true; $('stBackdrop').hidden = true; stId = 0; }
 
   /* ---------- Вкладка Claude ---------- */
   var ST_ORDER = {};
@@ -295,15 +473,18 @@
     return false;
   }
 
-  function updateCounts(c) {
+  function updateCounts(c, filtered) {
     $('cnt-today').textContent = c ? c.today || '' : '';
     $('cnt-today').classList.toggle('red', !!(c && c.overdue));
-    $('cnt-week').textContent = c ? c.week || '' : '';
-    $('cnt-month').textContent = c ? c.month || '' : '';
+    $('cnt-plan').textContent = c ? c.month || '' : '';
     var nq = state.agent && state.agent.questions ? state.agent.questions.length : 0;
     $('cnt-claude').textContent = nq || '';
     $('cnt-claude').classList.toggle('badge', nq > 0);
-    document.querySelectorAll('.tab').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === state.tab); });
+    $('sn-today').textContent = c ? c.today || '' : ''; $('sn-today').classList.toggle('red', !!(c && c.overdue));
+    $('sn-plan').textContent = c ? c.month || '' : '';
+    $('sn-board').textContent = filtered ? filtered.length || '' : '';
+    $('sn-claude').textContent = nq || ''; $('sn-claude').classList.toggle('red', nq > 0);
+    document.querySelectorAll('.tab, .nav-item[data-tab]').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === state.tab); });
   }
 
   /* ---------- Уведомления ---------- */
@@ -355,18 +536,20 @@
     var prevStatus = t.status;
     haptic('success');
     var go = function () {
+      rememberDone(t);
       optimistic(id, function (x) { x.status = ST.DONE; }, 'setStatus', { id: id, status: ST.DONE }, function (res) {
         if (res.suggestAchievement) openAchievement(res.task, res.suggestAchievement);
-      }).catch(function () { });
+      }).catch(function () { forgetDone(id); render(); });
       toast('Готово: ' + t.title, { action: 'Вернуть', onAction: function () { actRestore(id, prevStatus, t); } });
     };
     if (cardEl) { cardEl.classList.add('done-anim'); setTimeout(go, 260); } else go();
   }
   function actRestore(id, status, snapshot) {
+    forgetDone(id);
     var t = clone(snapshot); t.status = status; replaceTask(t); render(); saveCache();
     haptic('light');
     api('setStatus', { id: id, status: status }).then(function (res) { replaceTask(res.task); render(); saveCache(); })
-      .catch(function (err) { state.tasks = state.tasks.filter(function (x) { return x.id !== id; }); fail(err); });
+      .catch(function (err) { state.tasks = state.tasks.filter(function (x) { return x.id !== id; }); rememberDone(snapshot); fail(err); });
   }
   function actMove(id, to, date) {
     var t = findTask(id); if (!t || id < 0) return;
@@ -447,8 +630,9 @@
   }
   function ymdDMs(ymd) { var p = ymd.split('-'); return p[2] + '.' + p[1]; }
 
-  function openForm(mode, task) {
+  function openForm(mode, task, opts) {
     if (!state.meta) return;
+    opts = opts || {};
     var td = today();
     if (mode === 'edit') {
       form = { mode: mode, id: task.id, sphere: task.sphere, project: task.project, deadline: task.deadline, status: task.status, ipr: task.ipr || '', executor: isClaude(task) ? CLAUDE : '', touched: {}, orig: clone(task) };
@@ -457,11 +641,11 @@
       $('fSave').textContent = 'Сохранить';
     } else {
       var sph = state.sphere || (state.meta.spheres.indexOf('Личное') >= 0 ? 'Личное' : state.meta.spheres[state.meta.spheres.length - 1]);
-      form = { mode: mode, id: null, sphere: sph, project: state.project || '', deadline: state.tab === 'today' ? td : '', status: ST.NEW, ipr: '', executor: state.tab === 'claude' ? CLAUDE : '', touched: {} };
+      form = { mode: mode, id: null, sphere: sph, project: state.project || '', deadline: state.tab === 'today' ? td : '', status: opts.status || ST.NEW, ipr: '', executor: state.tab === 'claude' ? CLAUDE : '', touched: {} };
       if (state.sphere) form.touched.sphere = true;
       if (state.project) form.touched.project = true;
       $('fQuick').value = ''; $('fTitle').value = ''; $('fNote').value = '';
-      $('editTitle').textContent = 'Новая задача'; $('editId').textContent = '';
+      $('editTitle').textContent = form.status !== ST.NEW ? 'Новая: ' + BOARD_NAMES[form.status].toLowerCase() : 'Новая задача'; $('editId').textContent = '';
       $('fSave').textContent = 'Добавить';
     }
     $('quickWrap').hidden = mode !== 'add';
@@ -469,11 +653,12 @@
     $('fCancelTask').hidden = mode === 'add';
     $('fIpr').dataset.v = '__';
     renderForm();
-    $('editPage').hidden = false;
+    $('editPage').hidden = false; $('editBackdrop').hidden = false;
     document.body.style.overflow = 'hidden';
     autosize($('fTitle')); autosize($('fNote'));
     if (tg && tg.BackButton && inTelegram) { tg.BackButton.show(); }
     if (mode === 'add') setTimeout(function () { $('fQuick').focus(); }, 60);
+    if (mode === 'add' && opts.text) { $('fQuick').value = opts.text; onQuickInput(); }
   }
   function formDirty() {
     if (!form) return false;
@@ -490,7 +675,7 @@
       if (!window.confirm(ask)) return;
     }
     form = null;
-    $('editPage').hidden = true;
+    $('editPage').hidden = true; $('editBackdrop').hidden = true;
     document.body.style.overflow = '';
     if (tg && tg.BackButton && inTelegram) tg.BackButton.hide();
   }
@@ -518,10 +703,11 @@
     if (!title) { haptic('error'); toast('Напиши название', { error: true }); $('fTitle').focus(); return; }
     var note = $('fNote').value;
     var f = form;
-    var data = { title: title, sphere: f.sphere, project: projectsOf(f.sphere).indexOf(f.project) >= 0 ? f.project : '', deadline: f.deadline || '', note: note, executor: f.executor || '' };
+    var data = { status: f.mode === 'add' && f.status !== ST.NEW ? f.status : undefined, title: title, sphere: f.sphere, project: projectsOf(f.sphere).indexOf(f.project) >= 0 ? f.project : '', deadline: f.deadline || '', note: note, executor: f.executor || '' };
     if (f.sphere === state.meta.achievementSphere) data.ipr = String(f.ipr || ''); else data.ipr = f.mode === 'edit' ? (f.orig.ipr || '') : '';
     closeForm(true);
     if (f.mode === 'add') return createTask(data);
+    delete data.status;
     var id = f.id, o = f.orig, p = { id: id };
     ['title', 'sphere', 'project', 'deadline', 'note', 'ipr', 'executor'].forEach(function (k) { if (String(data[k] || '') !== String(o[k] || '')) p[k] = data[k]; });
     if (f.status !== o.status) p.status = f.status;
@@ -533,24 +719,27 @@
       if (p.status === ST.WAIT && o.status !== ST.WAIT) x.waitSince = today();
     }, 'update', p, function (res) {
       if (res.suggestAchievement) openAchievement(res.task, res.suggestAchievement);
-    }).catch(function () { });
+    }).catch(function () { if (wasDone) { forgetDone(id); render(); } });
+    if (wasDone) rememberDone(Object.assign(clone(o), data, { status: ST.DONE }));
     if (wasDone) toast('Готово: ' + data.title, { action: 'Вернуть', onAction: function () { actRestore(id, o.status, o); } });
     else toast('Сохранено');
   }
 
   var tempId = -1;
   function createTask(data) {
+    if (!data.status) delete data.status;
     var tmp = Object.assign({ id: tempId--, created: today(), status: ST.NEW, waitSince: '', closed: '', achievement: '', source: 'Мини-апп' }, data);
     state.tasks.push(tmp); render();
     haptic('success');
     api('create', data).then(function (res) {
       state.tasks = state.tasks.filter(function (x) { return x.id !== tmp.id; });
       replaceTask(res.task); render(); saveCache();
+      if (data.status === ST.WORK && res.task.status !== ST.WORK) optimistic(res.task.id, function (x) { x.status = ST.WORK; }, 'setStatus', { id: res.task.id, status: ST.WORK }).catch(function () { });
       toast((isClaude(res.task) ? 'Поручил Claude #' : 'Добавил #') + res.task.id + ', ' + res.task.sphere + (res.task.project ? ' / ' + res.task.project : '') + ', ' + deadlineShort(res.task.deadline, today()));
     }).catch(function (err) {
       state.tasks = state.tasks.filter(function (x) { return x.id !== tmp.id; });
       fail(err);
-      openForm('add'); $('fQuick').value = ''; $('fTitle').value = data.title; $('fNote').value = data.note || '';
+      openForm('add', null, { status: data.status }); $('fQuick').value = ''; $('fTitle').value = data.title; $('fNote').value = data.note || '';
       form.sphere = data.sphere; form.project = data.project; form.deadline = data.deadline; form.touched = { title: true, sphere: true, project: true, deadline: true };
       renderForm();
     });
@@ -575,6 +764,7 @@
     var content = $('content'), sx = 0, sy = 0, card = null, inner = null, bg = null, dx = 0, mode = '';
     content.addEventListener('touchstart', function (e) {
       var c = e.target.closest('.card'); if (!c || +c.dataset.id < 0) return;
+      if (!c.querySelector('.card-bg')) return;
       card = c; inner = c.querySelector('.card-inner'); bg = c.querySelector('.card-bg');
       sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0; mode = '';
     }, { passive: true });
@@ -600,6 +790,112 @@
     content.addEventListener('touchend', end); content.addEventListener('touchcancel', end);
   }
 
+  /* ---------- Вкладки, быстрый ввод ---------- */
+  function setTab(tab) {
+    if (!TAB_TITLES[tab]) return;
+    state.tab = tab; state.sel = 0; haptic('select'); saveUi(); render(); window.scrollTo(0, 0);
+  }
+  function defaultSphere() { return state.meta.spheres.indexOf('Личное') >= 0 ? 'Личное' : state.meta.spheres[state.meta.spheres.length - 1]; }
+  function quickCreate(text) {
+    text = String(text || '').trim();
+    if (!text || !state.meta) { haptic('error'); return; }
+    var rules = state.meta.parseRules || [], td = today();
+    var r = ruleParse(text, td, rules);
+    var hasMatch = detectProject(text, rules).score > 0;
+    var sphere = state.sphere || (hasMatch && state.meta.spheres.indexOf(r.sphere) >= 0 ? r.sphere : defaultSphere());
+    var project = state.sphere ? (state.project || (r.sphere === state.sphere ? r.project || '' : '')) : (hasMatch ? r.project || '' : '');
+    var dt = parseDateRu(text, td);
+    var data = { title: r.title || text, sphere: sphere, project: projectsOf(sphere).indexOf(project) >= 0 ? project : '', deadline: dt ? dt.ymd : (state.tab === 'today' ? td : ''), note: '', executor: state.tab === 'claude' ? CLAUDE : '', ipr: '' };
+    $('quickDesk').value = '';
+    createTask(data);
+  }
+
+  /* ---------- Поиск и команды (⌘K) ---------- */
+  var cmdk = { items: [], i: 0 };
+  function openCmdk() {
+    if (!state.meta) return;
+    $('cmdk').hidden = false; $('cmdkBackdrop').hidden = false; $('cmdkInput').value = ''; cmdk.i = 0; renderCmdk();
+    setTimeout(function () { $('cmdkInput').focus(); }, 30);
+  }
+  function closeCmdk() { $('cmdk').hidden = true; $('cmdkBackdrop').hidden = true; }
+  function renderCmdk() {
+    var q = normalize($('cmdkInput').value.trim()), items = [];
+    var cmds = [
+      { label: 'Новая задача', sub: 'N', run: function () { openForm('add'); } },
+      { label: 'Открыть: Сегодня', run: function () { setTab('today'); } },
+      { label: 'Открыть: План', run: function () { setTab('plan'); } },
+      { label: 'Открыть: Доска', run: function () { setTab('board'); } },
+      { label: 'Открыть: Claude', run: function () { setTab('claude'); } },
+      { label: 'Сфера: все', run: function () { state.sphere = ''; state.project = ''; saveUi(); render(); } }
+    ].concat(state.meta.spheres.map(function (sp) { return { label: 'Сфера: ' + sp, run: function () { state.sphere = sp; state.project = ''; saveUi(); render(); } }; }))
+      .concat([{ label: state.theme === 'light' ? 'Темная тема' : 'Светлая тема', run: toggleTheme }]);
+    cmds.forEach(function (c) { if (!q || normalize(c.label).indexOf(q) >= 0) items.push({ kind: 'cmd', label: c.label, sub: c.sub || '', run: c.run }); });
+    var tasks = state.tasks.filter(function (t) { return t.id > 0 && isOpen(t); });
+    if (q) {
+      var idq = q.replace(/^#/, '');
+      tasks = tasks.filter(function (t) { return normalize(t.title + ' ' + (t.note || '') + ' ' + t.sphere + ' ' + (t.project || '')).indexOf(q) >= 0 || String(t.id) === idq; });
+    } else tasks = [];
+    tasks.slice(0, 30).forEach(function (t) {
+      items.push({ kind: 'task', label: t.title, sub: '#' + t.id + ' · ' + t.sphere + (t.deadline ? ' · ' + deadlineShort(t.deadline, today()) : ''), run: function () { openForm('edit', t); } });
+    });
+    if (!q) items = items.slice(0, 7);
+    cmdk.items = items; if (cmdk.i >= items.length) cmdk.i = 0;
+    var html = '', lastKind = '';
+    items.forEach(function (it, i) {
+      if (it.kind !== lastKind) { html += '<div class="cmdk-h">' + (it.kind === 'cmd' ? 'Команды' : 'Задачи') + '</div>'; lastKind = it.kind; }
+      html += '<button class="cmdk-item' + (i === cmdk.i ? ' on' : '') + '" data-i="' + i + '"><span class="ci-main">' + esc(it.label) + '</span><span class="ci-sub">' + esc(it.sub) + '</span></button>';
+    });
+    $('cmdkList').innerHTML = html || '<div class="cmdk-empty">Ничего не нашлось</div>';
+  }
+  function paintCmdk() {
+    document.querySelectorAll('.cmdk-item').forEach(function (b) { b.classList.toggle('on', +b.dataset.i === cmdk.i); });
+    var on = document.querySelector('.cmdk-item.on'); if (on) on.scrollIntoView({ block: 'nearest' });
+  }
+  function runCmdk(i) { var it = cmdk.items[i]; if (!it) return; closeCmdk(); it.run(); }
+
+  /* ---------- Клавиши (ноутбук) ---------- */
+  function visibleIds() {
+    return Array.prototype.map.call(document.querySelectorAll('#content .card[data-id], #content .kcard[data-id]'), function (el) { return +el.dataset.id; })
+      .filter(function (id) { return id > 0 && !!findTask(id); });
+  }
+  function paintSel() {
+    document.querySelectorAll('#content .sel').forEach(function (el) { el.classList.remove('sel'); });
+    if (!state.sel) return;
+    var el = document.querySelector('#content .card[data-id="' + state.sel + '"], #content .kcard[data-id="' + state.sel + '"]');
+    if (el) { el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); }
+  }
+  function onKey(e) {
+    var k = e.key;
+    if ((e.metaKey || e.ctrlKey) && (k === 'k' || k === 'K' || k === 'л' || k === 'Л')) { e.preventDefault(); if (form) return; if ($('cmdk').hidden) openCmdk(); else closeCmdk(); return; }
+    if (k === 'Escape') {
+      if (!$('cmdk').hidden) closeCmdk();
+      else if (!$('stSheet').hidden) closeStatusSheet();
+      else if (!$('achSheet').hidden) closeAchievement();
+      else if (form) closeForm(false);
+      else if (state.sel) { state.sel = 0; paintSel(); }
+      return;
+    }
+    var tag = (e.target && e.target.tagName) || '';
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (form || !$('cmdk').hidden || !$('achSheet').hidden || !$('stSheet').hidden || !state.meta) return;
+    var code = e.code || '';
+    if (e.repeat && /^(KeyD|KeyT|KeyW|Digit[1-4]|Enter)$/.test(code)) return;
+    if (k === '/' || code === 'Slash') { e.preventDefault(); openCmdk(); return; }
+    if (code === 'KeyN') { e.preventDefault(); if (isPhone()) openForm('add'); else $('quickDesk').focus(); return; }
+    if (state.tab === 'claude') return;
+    var ids = visibleIds(), pos = ids.indexOf(state.sel);
+    if (code === 'KeyJ' || k === 'ArrowDown') { e.preventDefault(); if (ids.length) { state.sel = ids[Math.min(ids.length - 1, pos + 1)]; paintSel(); } return; }
+    if (code === 'KeyK' || k === 'ArrowUp') { e.preventDefault(); if (ids.length) { state.sel = ids[pos <= 0 ? 0 : pos - 1]; paintSel(); } return; }
+    var t = state.sel && findTask(state.sel); if (!t) return;
+    var nextSel = function () { var i = ids.indexOf(t.id); state.sel = ids[i + 1] || ids[i - 1] || 0; };
+    if (k === 'Enter') { if (e.target !== document.body && !$('content').contains(e.target)) return; e.preventDefault(); openForm('edit', t); }
+    else if (code === 'KeyD') { nextSel(); actDone(t.id); }
+    else if (code === 'KeyT') { if (state.tab === 'today') nextSel(); actMove(t.id, 'tomorrow'); }
+    else if (code === 'KeyW') actWait(t.id, t.status !== ST.WAIT);
+    else if (/^Digit[1-4]$/.test(code)) setStatus(t.id, BOARD[+code.slice(5) - 1]);
+    setTimeout(paintSel, 0);
+  }
+
   /* ---------- События ---------- */
   function setupEvents() {
     $('sphereChips').addEventListener('click', function (e) {
@@ -610,18 +906,56 @@
       var b = e.target.closest('[data-project]'); if (!b) return;
       state.project = b.dataset.project; haptic('select'); saveUi(); render();
     });
-    $('tabs').addEventListener('click', function (e) {
-      var b = e.target.closest('.tab'); if (!b) return;
-      state.tab = b.dataset.tab; haptic('select'); saveUi(); render(); window.scrollTo(0, 0);
+    var onTab = function (e) {
+      var b = e.target.closest('[data-tab]'); if (!b) return;
+      setTab(b.dataset.tab);
+    };
+    $('tabs').addEventListener('click', onTab); $('sideNav').addEventListener('click', onTab);
+    $('sideSpheres').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-sphere]'); if (!b) return;
+      state.sphere = b.dataset.sphere; state.project = ''; saveUi(); render();
     });
+    $('btnTheme').addEventListener('click', toggleTheme); $('sideTheme').addEventListener('click', toggleTheme);
+    $('btnSearch').addEventListener('click', openCmdk);
+    $('btnFull').addEventListener('click', function () { try { tg.requestFullscreen(); } catch (er) { } });
+    $('quickOpen').addEventListener('click', function () { haptic('light'); openForm('add'); });
+    $('quickDesk').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); quickCreate(this.value); }
+      else if (e.key === 'Escape') { this.value = ''; this.blur(); }
+    });
+    $('editBackdrop').addEventListener('click', function () { closeForm(false); });
+    $('stBackdrop').addEventListener('click', function () { if (Date.now() - stOpenedAt > 400) closeStatusSheet(); });
+    $('stList').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-st]'); if (!b) return;
+      var id = stId; closeStatusSheet(); setStatus(id, b.dataset.st);
+    });
+    $('cmdkBackdrop').addEventListener('click', closeCmdk);
+    $('cmdkInput').addEventListener('input', function () { cmdk.i = 0; renderCmdk(); });
+    $('cmdkInput').addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); var n = cmdk.items.length; if (n) { cmdk.i = (cmdk.i + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; paintCmdk(); } }
+      else if (e.key === 'Enter') { e.preventDefault(); runCmdk(cmdk.i); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeCmdk(); }
+    });
+    $('cmdkList').addEventListener('click', function (e) { var b = e.target.closest('[data-i]'); if (b) runCmdk(+b.dataset.i); });
     $('content').addEventListener('input', function (e) {
       if (e.target.classList.contains('q-input')) { state.drafts[+e.target.dataset.row] = e.target.value; autosize(e.target); }
     });
     $('content').addEventListener('click', function (e) {
       if (state.tab === 'claude') { onClaudeClick(e); return; }
+      var kc = e.target.closest('.kcard');
+      if (kc) {
+        if (kc.dataset.lp) { delete kc.dataset.lp; return; }
+        var kid = +kc.dataset.id, kt = findTask(kid);
+        if (kt && kid > 0) { state.sel = kid; openForm('edit', kt); }
+        else if (!kt) { var dt = state.doneLocal.filter(function (x) { return x.id === kid; })[0]; if (dt) openStatusSheet(kid); }
+        return;
+      }
       var b = e.target.closest('[data-act]'); if (!b) return;
       var act = b.dataset.act;
       if (act === 'toggleNoDate') { state.collapsedNoDate = !state.collapsedNoDate; render(); return; }
+      if (act === 'plan') { state.plan = b.dataset.v; haptic('select'); saveUi(); render(); return; }
+      if (act === 'bcol') { state.boardCol = +b.dataset.i; haptic('select'); saveUi(); document.querySelectorAll('.board-seg .chip').forEach(function (c, k) { c.classList.toggle('active', k === state.boardCol); }); var bd = $('board'); if (bd) bd.scrollTo({ left: state.boardCol * colStep(bd), behavior: 'smooth' }); return; }
+      if (act === 'coladd') { haptic('light'); openForm('add', null, { status: b.dataset.st }); return; }
       var card = b.closest('.card'); if (!card) return;
       var id = +card.dataset.id, t = findTask(id); if (!t) return;
       if (act === 'open') { if (id > 0) openForm('edit', t); return; }
@@ -631,7 +965,6 @@
       else if (act === 'wait') actWait(id, true);
       else if (act === 'work') actWait(id, false);
     });
-    $('fab').addEventListener('click', function () { haptic('light'); openForm('add'); });
     $('editClose').addEventListener('click', function () { closeForm(false); });
     $('fSave').addEventListener('click', saveForm);
     $('fCancelTask').addEventListener('click', cancelTask);
@@ -665,9 +998,7 @@
     $('achYes').addEventListener('click', saveAchievement);
     $('achNo').addEventListener('click', function () { closeAchievement(); haptic('light'); });
     $('achBackdrop').addEventListener('click', closeAchievement);
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { if (!$('achSheet').hidden) closeAchievement(); else if (form) closeForm(false); }
-    });
+    document.addEventListener('keydown', onKey);
     if (tg && tg.BackButton) tg.BackButton.onClick(function () { if (!$('achSheet').hidden) closeAchievement(); else closeForm(false); });
     document.addEventListener('visibilitychange', function () { if (!document.hidden && state.loaded && Date.now() - state.updatedAt > 60000) refresh(); });
   }
@@ -708,11 +1039,18 @@
   function start() {
     setupTelegram();
     var ui = readJSON(UI_KEY) || {};
+    if (ui.theme === 'light') state.theme = 'light';
+    if (ui.plan === 'month') state.plan = 'month';
+    if (ui.boardCol >= 0 && ui.boardCol < 4) state.boardCol = ui.boardCol;
     if (ui.tab) state.tab = ui.tab;
     if (ui.sphere !== undefined) { state.sphere = ui.sphere || ''; state.project = ui.project || ''; }
     if (params.get('sphere')) { state.sphere = params.get('sphere'); state.project = params.get('project') || ''; }
     if (params.get('tab')) state.tab = params.get('tab');
-    setupEvents(); setupSwipes();
+    if (params.get('theme')) state.theme = params.get('theme') === 'light' ? 'light' : 'dark';
+    if (state.tab === 'week' || state.tab === 'month') { state.plan = state.tab; state.tab = 'plan'; }
+    if (!TAB_TITLES[state.tab]) state.tab = 'today';
+    applyTheme(); loadDoneLocal();
+    setupEvents(); setupSwipes(); setupBoard();
     if (!inTelegram && !DEMO) {
       state.error = 'Открой мини-апп из Telegram, через кнопку в боте.';
       render(); return;

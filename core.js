@@ -265,6 +265,53 @@ function buildViews(tasks, today, sphereOrder) {
   };
 }
 
+/* ===================== Итоги по неделям ===================== */
+
+var LOG_BLOCKS = [
+  { key: 'done', type: 'сделано', title: 'Сделано' },
+  { key: 'wait', type: 'ждем', title: 'Ждем' },
+  { key: 'plan', type: 'план', title: 'План на следующую неделю' },
+  { key: 'note', type: 'заметка', title: 'Заметки' }
+];
+
+function mondayOf(ymd) { return ymdAdd(ymd, -((ymdWeekday(ymd) + 6) % 7)); }
+
+/**
+ * Записи итогов по неделям (пн-вс), свежая неделя первой, записи без даты в конце.
+ * log: [{date, type, what, details, who}]. Незнакомый тип попадает в заметки, чтобы запись не терялась.
+ */
+function buildLogWeeks(log, today) {
+  var byWeek = {}, thisMonday = mondayOf(today);
+  log.forEach(function (e) { var mon = e.date ? mondayOf(e.date) : ''; (byWeek[mon] = byWeek[mon] || []).push(e); });
+  return Object.keys(byWeek).sort().reverse().map(function (mon) {
+    var items = byWeek[mon].map(function (e, i) { return { e: e, i: i }; })
+      .sort(function (a, b) { return a.e.date < b.e.date ? -1 : a.e.date > b.e.date ? 1 : a.i - b.i; })
+      .map(function (x) { return x.e; });
+    var keyOf = function (e) {
+      var type = normalize(e.type).trim();
+      var b = LOG_BLOCKS.filter(function (x) { return x.type === type; })[0];
+      return b ? b.key : 'note';
+    };
+    var blocks = LOG_BLOCKS.map(function (b) {
+      return { key: b.key, title: b.title, items: items.filter(function (e) { return keyOf(e) === b.key; }) };
+    }).filter(function (b) { return b.items.length; });
+    if (!mon) return { from: '', to: '', label: 'Без даты', range: '', blocks: blocks };
+    var to = ymdAdd(mon, 6), range = ymdDM(mon) + ' - ' + ymdDM(to), n = ymdDiff(thisMonday, mon) / 7;
+    var label = n === 0 ? 'Эта неделя' : n === -1 ? 'Прошлая неделя' : n === 1 ? 'Следующая неделя' : range;
+    return { from: mon, to: to, label: label, range: range, blocks: blocks };
+  });
+}
+
+/** Текст недели для встречи: блоки и буллиты "Что - кто. Детали" */
+function logWeekText(week) {
+  var head = week.range ? 'Итоги недели ' + week.range : 'Итоги без даты';
+  return [head].concat(week.blocks.map(function (b) {
+    return b.title + ':\n' + b.items.map(function (e) {
+      return '• ' + e.what.replace(/\.+$/, '') + (e.who ? ' - ' + e.who : '') + (e.details ? '. ' + e.details : '');
+    }).join('\n');
+  })).join('\n\n');
+}
+
 /** Сводка для бота: "Просрочено 3, на сегодня 5, жду ответа 2" */
 function summaryLine(views) {
   var c = views.counts, parts = [];
@@ -336,7 +383,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseDateRu: parseDateRu, detectProject: detectProject, ruleParse: ruleParse, ruleMatches: ruleMatches,
     isRoutine: isRoutine, ymdAdd: ymdAdd, ymdDiff: ymdDiff, ymdWeekday: ymdWeekday, nextWeekday: nextWeekday,
-    buildViews: buildViews, summaryLine: summaryLine, dayLabel: dayLabel, deadlineShort: deadlineShort,
+    buildViews: buildViews, buildLogWeeks: buildLogWeeks, logWeekText: logWeekText, summaryLine: summaryLine, dayLabel: dayLabel, deadlineShort: deadlineShort,
     quickDates: quickDates, moveTarget: moveTarget, filterTasks: filterTasks, suggestAchievement: suggestAchievement,
     parseInitData: parseInitData, checkInitData: checkInitData, bytesToHex: bytesToHex, utf8Bytes: utf8Bytes
   };

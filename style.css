@@ -264,6 +264,19 @@ select.input { background-image: linear-gradient(45deg, transparent 50%, var(--h
   .card-inner:hover, .kcard:hover { background: var(--hover); }
 }
 
+/* ---------- Вкладка Итоги ---------- */
+.log-weeks { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin: 4px -16px 0; padding: 0 16px; }
+.log-weeks::-webkit-scrollbar { display: none; }
+.log-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 0; }
+.log-range { font-size: 14px; color: var(--sub); font-variant-numeric: tabular-nums; }
+.log-copy { height: 36px; padding: 0 14px; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 14px; font-weight: 500; white-space: nowrap; }
+.log-copy:active { opacity: .7; }
+.log-row { padding: 11px 14px; }
+.log-row + .log-row { border-top: 1px solid var(--line); }
+.log-row .title, .log-det { overflow-wrap: anywhere; }
+.log-det { margin-top: 4px; font-size: 13.5px; line-height: 1.4; color: var(--sub); white-space: pre-wrap; }
+.log-row .meta { margin-top: 6px; }
+
 /* ---------- Вкладка Claude ---------- */
 .c-task .card-inner { padding: 12px 14px; }
 .result { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--chip); color: var(--sub); font-size: 13.5px; line-height: 1.38; white-space: pre-wrap;

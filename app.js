@@ -9,7 +9,7 @@
   var COLORS = ['#7FA7C9', '#A58FD0', '#4CB782', '#E8A33D', '#5FB3B3', '#C98BB9', '#F06A6E'];
   var DONE_KEY = 'tasks.done.v1';
   var WIP_LIMIT = 5;
-  var TAB_TITLES = { today: 'Сегодня', plan: 'План', board: 'Доска', claude: 'Claude' };
+  var TAB_TITLES = { today: 'Сегодня', plan: 'План', board: 'Доска', log: 'Итоги', claude: 'Claude' };
   var ST = { NEW: 'Новая', WORK: 'В работе', WAIT: 'Жду ответа', DONE: 'Готово', CANCEL: 'Отменена' };
 
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -19,7 +19,7 @@
   var inTelegram = !!initData;
 
   var state = {
-    meta: null, tasks: [], agent: null, tab: 'today', plan: 'week', boardCol: 0, theme: 'dark', sel: 0, sphere: '', project: '', loaded: false, error: '',
+    meta: null, tasks: [], agent: null, log: null, logWeek: null, tab: 'today', plan: 'week', boardCol: 0, theme: 'dark', sel: 0, sphere: '', project: '', loaded: false, error: '',
     updatedAt: 0, collapsedNoDate: true, openReports: {}, drafts: {}, doneLocal: []
   };
   var $ = function (id) { return document.getElementById(id); };
@@ -66,7 +66,7 @@
   /* ---------- Кеш ---------- */
   function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function writeJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { } }
-  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, at: state.updatedAt }); }
+  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, log: state.log, at: state.updatedAt }); }
   function saveUi() { writeJSON(UI_KEY, { tab: state.tab, plan: state.plan, boardCol: state.boardCol, theme: state.theme, sphere: state.sphere, project: state.project }); }
   /* Закрытые задачи для колонки "Готово" (API отдает только открытые, поэтому помним закрытые здесь 7 дней) */
   function loadDoneLocal() {
@@ -130,6 +130,7 @@
       html += '<button class="chip' + (state.sphere === s ? ' active' : '') + '" data-sphere="' + esc(s) + '" style="--c:' + sphereColor(s) + '"><span class="dot"></span>' + esc(s) + '</button>';
     });
     $('sphereChips').innerHTML = html;
+    $('sphereChips').hidden = state.tab === 'log'; // итоги не делятся по сферам
     var mine = state.tasks.filter(function (t) { return isOpen(t) && !isClaude(t); });
     var cnt = function (s) { return mine.filter(function (t) { return !s || t.sphere === s; }).length; };
     $('sideSpheres').innerHTML = '<button class="nav-item' + (!state.sphere ? ' active' : '') + '" data-sphere=""><span class="lbl">Все сферы</span><span class="nav-n">' + (state.meta ? cnt('') : '') + '</span></button>' +
@@ -138,7 +139,7 @@
       }).join('');
     var projects = state.sphere ? projectsOf(state.sphere) : [];
     var pc = $('projectChips');
-    pc.hidden = !projects.length;
+    pc.hidden = !projects.length || state.tab === 'log';
     if (projects.length) {
       pc.innerHTML = '<button class="chip' + (!state.project ? ' active' : '') + '" data-project="">Все проекты</button>' +
         projects.map(function (p) { return '<button class="chip' + (state.project === p ? ' active' : '') + '" data-project="' + esc(p) + '">' + esc(p) + '</button>'; }).join('');
@@ -198,12 +199,14 @@
   var MONTH_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
   function renderHead() {
     var td = today(), p = td.split('-');
-    $('headDate').textContent = WD_FULL[ymdWeekday(td)] + ', ' + (+p[2]) + ' ' + MONTH_GEN[+p[1] - 1] + (state.sphere ? ' · ' + state.sphere : '');
+    $('headDate').textContent = WD_FULL[ymdWeekday(td)] + ', ' + (+p[2]) + ' ' + MONTH_GEN[+p[1] - 1] + (state.sphere && state.tab !== 'log' ? ' · ' + state.sphere : '');
+    $('quickBar').hidden = state.tab === 'log';
     $('headTitle').textContent = TAB_TITLES[state.tab] || 'Задачи';
     $('content').classList.toggle('wide', state.tab === 'board');
   }
 
   function render() {
+    if (state.tab === 'log' && !state.log && (state.loaded || state.error)) state.tab = 'today'; // итоги не пришли
     renderChips(); renderHead();
     var content = $('content');
     if (!state.meta) {
@@ -215,7 +218,9 @@
     var filtered = filterTasks(state.tasks.filter(function (t) { return !isClaude(t); }), state.sphere, state.project);
     var v = buildViews(filtered, td, state.meta.spheres);
     var html = '';
-    if (state.tab === 'claude') {
+    if (state.tab === 'log') {
+      html = state.log ? renderLog() : skeleton();
+    } else if (state.tab === 'claude') {
       html = renderClaude();
     } else if (state.tab === 'board') {
       html = renderBoard(filtered);
@@ -473,7 +478,48 @@
     return false;
   }
 
+  /* ---------- Вкладка Итоги (только чтение) ---------- */
+  function currentLogWeek(weeks) { return weeks.filter(function (w) { return w.from === state.logWeek; })[0] || weeks[0]; }
+  function logCard(e, key) {
+    var who = e.who ? '<span class="pill' + (key === 'wait' ? ' wait' : '') + '">' + (key === 'wait' ? 'ждем: ' : '') + esc(e.who) + '</span>' : '';
+    var meta = who + (e.date ? '<span>' + esc(ymdShort(e.date)) + '</span>' : '');
+    return '<div class="log-row"><div class="title">' + esc(e.what) + '</div>' +
+      (e.details ? '<div class="log-det">' + esc(e.details) + '</div>' : '') +
+      (meta ? '<div class="meta">' + meta + '</div>' : '') + '</div>';
+  }
+  function renderLog() {
+    var weeks = buildLogWeeks(state.log, today());
+    if (!weeks.length) return '<div class="empty"><b>Итогов пока нет</b>Надиктуй Claude, что сделал, и записи появятся здесь</div>';
+    var cur = currentLogWeek(weeks);
+    return '<div class="log-weeks">' + weeks.map(function (w) {
+      return '<button class="chip' + (w === cur ? ' active' : '') + '" data-act="logweek" data-v="' + w.from + '">' + esc(w.label) + '</button>';
+    }).join('') + '</div>' +
+      '<div class="log-bar"><span class="log-range">' + esc(cur.range) + '</span><button class="log-copy" data-act="logcopy">Скопировать для встречи</button></div>' +
+      cur.blocks.map(function (b) {
+        return '<div class="section"><div class="section-head"><span>' + esc(b.title) + '</span><span class="n">' + b.items.length + '</span></div>' +
+          '<div class="list">' + b.items.map(function (e) { return logCard(e, b.key); }).join('') + '</div></div>';
+      }).join('');
+  }
+  function copyText(text) {
+    var legacy = function () {
+      var ta = document.createElement('textarea'); ta.value = text; ta.readOnly = true; ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+      var ok = false; try { ok = document.execCommand('copy'); } catch (e) { }
+      ta.remove(); return ok ? Promise.resolve() : Promise.reject(new Error('copy'));
+    };
+    return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).catch(legacy) : legacy();
+  }
+  function onLogClick(e) {
+    var b = e.target.closest('[data-act]'); if (!b) return;
+    if (b.dataset.act === 'logweek') { state.logWeek = b.dataset.v; haptic('select'); render(); return; }
+    if (b.dataset.act === 'logcopy') {
+      copyText(logWeekText(currentLogWeek(buildLogWeeks(state.log, today()))))
+        .then(function () { haptic('success'); toast('Скопировано, можно вставлять'); }, function () { haptic('error'); toast('Не удалось скопировать', { error: true }); });
+    }
+  }
+
   function updateCounts(c, filtered) {
+    document.querySelectorAll('[data-tab="log"]').forEach(function (b) { b.hidden = !state.log; });
     $('cnt-today').textContent = c ? c.today || '' : '';
     $('cnt-today').classList.toggle('red', !!(c && c.overdue));
     $('cnt-plan').textContent = c ? c.month || '' : '';
@@ -792,7 +838,7 @@
 
   /* ---------- Вкладки, быстрый ввод ---------- */
   function setTab(tab) {
-    if (!TAB_TITLES[tab]) return;
+    if (!TAB_TITLES[tab] || tab === 'log' && !state.log) return;
     state.tab = tab; state.sel = 0; haptic('select'); saveUi(); render(); window.scrollTo(0, 0);
   }
   function defaultSphere() { return state.meta.spheres.indexOf('Личное') >= 0 ? 'Личное' : state.meta.spheres[state.meta.spheres.length - 1]; }
@@ -824,10 +870,11 @@
       { label: 'Новая задача', sub: 'N', run: function () { openForm('add'); } },
       { label: 'Открыть: Сегодня', run: function () { setTab('today'); } },
       { label: 'Открыть: План', run: function () { setTab('plan'); } },
-      { label: 'Открыть: Доска', run: function () { setTab('board'); } },
+      { label: 'Открыть: Доска', run: function () { setTab('board'); } }
+    ].concat(state.log ? [{ label: 'Открыть: Итоги', run: function () { setTab('log'); } }] : []).concat([
       { label: 'Открыть: Claude', run: function () { setTab('claude'); } },
       { label: 'Сфера: все', run: function () { state.sphere = ''; state.project = ''; saveUi(); render(); } }
-    ].concat(state.meta.spheres.map(function (sp) { return { label: 'Сфера: ' + sp, run: function () { state.sphere = sp; state.project = ''; saveUi(); render(); } }; }))
+    ]).concat(state.meta.spheres.map(function (sp) { return { label: 'Сфера: ' + sp, run: function () { state.sphere = sp; state.project = ''; saveUi(); render(); } }; }))
       .concat([{ label: state.theme === 'light' ? 'Темная тема' : 'Светлая тема', run: toggleTheme }]);
     cmds.forEach(function (c) { if (!q || normalize(c.label).indexOf(q) >= 0) items.push({ kind: 'cmd', label: c.label, sub: c.sub || '', run: c.run }); });
     var tasks = state.tasks.filter(function (t) { return t.id > 0 && isOpen(t); });
@@ -882,7 +929,7 @@
     if (e.repeat && /^(KeyD|KeyT|KeyW|Digit[1-4]|Enter)$/.test(code)) return;
     if (k === '/' || code === 'Slash') { e.preventDefault(); openCmdk(); return; }
     if (code === 'KeyN') { e.preventDefault(); if (isPhone()) openForm('add'); else $('quickDesk').focus(); return; }
-    if (state.tab === 'claude') return;
+    if (state.tab === 'claude' || state.tab === 'log') return;
     var ids = visibleIds(), pos = ids.indexOf(state.sel);
     if (code === 'KeyJ' || k === 'ArrowDown') { e.preventDefault(); if (ids.length) { state.sel = ids[Math.min(ids.length - 1, pos + 1)]; paintSel(); } return; }
     if (code === 'KeyK' || k === 'ArrowUp') { e.preventDefault(); if (ids.length) { state.sel = ids[pos <= 0 ? 0 : pos - 1]; paintSel(); } return; }
@@ -942,6 +989,7 @@
     });
     $('content').addEventListener('click', function (e) {
       if (state.tab === 'claude') { onClaudeClick(e); return; }
+      if (state.tab === 'log') { onLogClick(e); return; }
       var kc = e.target.closest('.kcard');
       if (kc) {
         if (kc.dataset.lp) { delete kc.dataset.lp; return; }
@@ -1006,7 +1054,7 @@
   /* ---------- Загрузка ---------- */
   function applyBootstrap(data) {
     state.meta = data.meta; state.meta.todayLocal = data.meta.today;
-    state.tasks = data.tasks; state.agent = data.agent || null; state.updatedAt = Date.now(); state.error = ''; state.loaded = true;
+    state.tasks = data.tasks; state.agent = data.agent || null; state.log = Array.isArray(data.log) ? data.log : null; state.updatedAt = Date.now(); state.error = ''; state.loaded = true;
     if (state.sphere && state.meta.spheres.indexOf(state.sphere) < 0) { state.sphere = ''; state.project = ''; }
   }
   var refreshing = false;
@@ -1057,7 +1105,7 @@
     }
     var cache = DEMO ? null : readJSON(CACHE_KEY);
     if (cache && cache.meta) {
-      state.meta = cache.meta; state.meta.todayLocal = localToday(); state.tasks = cache.tasks || []; state.agent = cache.agent || null; state.updatedAt = cache.at || 0;
+      state.meta = cache.meta; state.meta.todayLocal = localToday(); state.tasks = cache.tasks || []; state.agent = cache.agent || null; state.log = cache.log || null; state.updatedAt = cache.at || 0;
       render(); handleDeepLink();
     } else render();
     refresh();
@@ -1097,10 +1145,21 @@
         settings: [{ sphere: 'Студия', active: true, model: 'Sonnet', schedule: 'каждый день 9:00 и 17:00', lastRun: '03.12.2026 09:20', lastResult: 'Сделал 1 задачу, 1 вопрос к тебе' }, { sphere: 'Проект Б', active: true, model: 'Opus', schedule: 'каждый день 9:30 и 17:30', lastRun: '', lastResult: '' }],
         models: ['Sonnet', 'Opus']
       };
+      var lg = function (n, type, what, details, who) { return { date: d(n), type: type, what: what, details: details || '', who: who || '' }; };
+      demo.log = [
+        lg(-14, 'Сделано', 'Согласовал план публикаций на месяц'),
+        lg(-7, 'Сделано', 'Собрал отчет по каналам за прошлый месяц', 'Рост 4% к октябрю, два канала просели из-за паузы в публикациях', 'Коллега А'),
+        lg(-7, 'План', 'Проверить расхождения в статистике'),
+        lg(0, 'Сделано', 'Проверил презентацию по итогам недели, нашел расхождения в цифрах и подсветил их', 'Слайд с ростом сравнивает 7 дней с 8, в пересчете на день роста нет', 'Коллега А'),
+        lg(0, 'Сделано', 'Задал уточняющие вопросы по сервису статистики', '', 'Коллега Б (техподдержка)'),
+        lg(0, 'Ждем', 'Обратная связь по тесту целевых действий', 'Пока не выходит на связь', 'Партнер'),
+        lg(0, 'План', 'Запустить тест на двух каналах', 'Бюджет согласован'),
+        lg(0, 'Заметка', 'На встрече обсудить доступы к статистике')
+      ];
     }
     var find = function (id) { return demo.tasks.filter(function (t) { return t.id === id; })[0]; };
     var res;
-    if (method === 'bootstrap') res = { meta: clone(demo.meta), tasks: clone(demo.tasks.filter(isOpen)), agent: clone(demo.agent) };
+    if (method === 'bootstrap') res = { meta: clone(demo.meta), tasks: clone(demo.tasks.filter(isOpen)), agent: clone(demo.agent), log: params.get('nolog') ? null : clone(demo.log) };
     else if (method === 'agentAnswer') { demo.agent.questions = demo.agent.questions.filter(function (q) { return q.row !== p.row; }); res = { ok: true }; }
     else if (method === 'agentSettings') { demo.agent.settings.forEach(function (st) { if (st.sphere === p.sphere) { if (p.model) st.model = p.model; if (p.active !== undefined) st.active = p.active; } }); res = { settings: clone(demo.agent.settings) }; }
     else if (method === 'create') { var t = Object.assign({ id: demo.next++, created: td, status: 'Новая', waitSince: '', closed: '', achievement: '', source: 'Мини-апп' }, p); demo.tasks.push(t); res = { task: clone(t) }; }

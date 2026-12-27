@@ -8,6 +8,8 @@
   var UI_KEY = 'tasks.ui.v1';
   var COLORS = ['#7FA7C9', '#A58FD0', '#4CB782', '#E8A33D', '#5FB3B3', '#C98BB9', '#F06A6E'];
   var DONE_KEY = 'tasks.done.v1';
+  var DRAFT_KEY = 'tasks.logdraft.v1';
+  var LOG_TYPES = ['Сделано', 'Ждем', 'План', 'Заметка'], LOG_OFF = 'Убрано';
   var WIP_LIMIT = 5;
   var TAB_TITLES = { today: 'Сегодня', plan: 'План', board: 'Доска', log: 'Итоги', claude: 'Claude' };
   var ST = { NEW: 'Новая', WORK: 'В работе', WAIT: 'Жду ответа', DONE: 'Готово', CANCEL: 'Отменена' };
@@ -66,7 +68,7 @@
   /* ---------- Кеш ---------- */
   function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function writeJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { } }
-  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, log: state.log, at: state.updatedAt }); }
+  function saveCache() { if (!DEMO && state.meta) writeJSON(CACHE_KEY, { meta: state.meta, tasks: state.tasks, agent: state.agent, log: state.log && state.log.filter(function (e) { return e.row; }), at: state.updatedAt }); }
   function saveUi() { writeJSON(UI_KEY, { tab: state.tab, plan: state.plan, boardCol: state.boardCol, theme: state.theme, sphere: state.sphere, project: state.project }); }
   /* Закрытые задачи для колонки "Готово" (API отдает только открытые, поэтому помним закрытые здесь 7 дней) */
   function loadDoneLocal() {
@@ -201,6 +203,7 @@
     var td = today(), p = td.split('-');
     $('headDate').textContent = WD_FULL[ymdWeekday(td)] + ', ' + (+p[2]) + ' ' + MONTH_GEN[+p[1] - 1] + (state.sphere && state.tab !== 'log' ? ' · ' + state.sphere : '');
     $('quickBar').hidden = state.tab === 'log';
+    $('logTop').hidden = state.tab !== 'log' || !state.log;
     $('headTitle').textContent = TAB_TITLES[state.tab] || 'Задачи';
     $('content').classList.toggle('wide', state.tab === 'board');
   }
@@ -478,27 +481,167 @@
     return false;
   }
 
-  /* ---------- Вкладка Итоги (только чтение) ---------- */
-  function currentLogWeek(weeks) { return weeks.filter(function (w) { return w.from === state.logWeek; })[0] || weeks[0]; }
-  function logCard(e, key) {
-    var who = e.who ? '<span class="pill' + (key === 'wait' ? ' wait' : '') + '">' + (key === 'wait' ? 'ждем: ' : '') + esc(e.who) + '</span>' : '';
-    var meta = who + (e.date ? '<span>' + esc(ymdShort(e.date)) + '</span>' : '');
-    return '<div class="log-row"><div class="title">' + esc(e.what) + '</div>' +
+  /* ---------- Вкладка Итоги: журнал недели ---------- */
+  var logDraft = { text: '', type: LOG_TYPES[0], who: '', date: '' }; // date пустая = по выбранной неделе
+  var logEdit = null; // открытая запись: {entry, type}
+  var logTmp = 0;
+  var LOG_PILL = { done: ' green', wait: ' wait', plan: '', note: ' ghost' };
+
+  function logType(e) { return LOG_TYPES[['done', 'wait', 'plan', 'note'].indexOf(logKey(e))]; }
+  function logWeeks() { return buildLogWeeks(state.log || [], today()); }
+  function curWeekFrom() { return state.logWeek === null ? mondayOf(today()) : state.logWeek; }
+  function currentLogWeek(weeks) {
+    var from = curWeekFrom();
+    return weeks.filter(function (w) { return w.from === from; })[0] || weeks.filter(function (w) { return w.from === mondayOf(today()); })[0];
+  }
+  function setLogWeek(from) { state.logWeek = from === mondayOf(today()) ? null : from; logDraft.date = ''; haptic('select'); render(); }
+  function stepLogWeek(d) { // d = 1 вперед, -1 назад; список идет от новых к старым
+    var weeks = logWeeks(), i = weeks.indexOf(currentLogWeek(weeks)), w = weeks[i - d];
+    if (w) setLogWeek(w.from);
+  }
+  function saveLogDraft() { if (!DEMO) writeJSON(DRAFT_KEY, logDraft); }
+  function renderLogForm() {
+    $('logType').innerHTML = chipsHtml(LOG_TYPES, logDraft.type, 'v');
+    $('logWho').hidden = logDraft.type !== 'Ждем';
+    $('logDate').value = logDraft.date || logDefaultDate(curWeekFrom(), today());
+  }
+  function renderLogTop(weeks, cur) {
+    var i = weeks.indexOf(cur), html = weeks.map(function (w) {
+      return '<option value="' + w.from + '">' + esc(w.label === w.range || !w.range ? w.label : w.label + ' · ' + w.range) + (w.count ? ' (' + w.count + ')' : '') + '</option>';
+    }).join('');
+    var sel = $('logWeek');
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; } // открытый список зря не перерисовываем
+    sel.value = cur.from;
+    $('logPrev').disabled = i >= weeks.length - 1; $('logNext').disabled = i <= 0;
+    $('logNow').hidden = cur.from === mondayOf(today());
+    renderLogForm();
+  }
+  function logCard(e) {
+    return '<button class="log-row' + (e.row ? '' : ' pending') + '" data-act="logopen" data-row="' + e.row + '"><div class="title">' + esc(e.what) + '</div>' +
       (e.details ? '<div class="log-det">' + esc(e.details) + '</div>' : '') +
-      (meta ? '<div class="meta">' + meta + '</div>' : '') + '</div>';
+      '<div class="meta"><span class="pill' + LOG_PILL[logKey(e)] + '">' + logType(e) + '</span>' + (e.who ? '<span>' + esc(e.who) + '</span>' : '') + (e.row ? '' : '<span>сохраняю</span>') + '</div></button>';
   }
   function renderLog() {
-    var weeks = buildLogWeeks(state.log, today());
-    if (!weeks.length) return '<div class="empty"><b>Итогов пока нет</b>Надиктуй Claude, что сделал, и записи появятся здесь</div>';
-    var cur = currentLogWeek(weeks);
-    return '<div class="log-weeks">' + weeks.map(function (w) {
-      return '<button class="chip' + (w === cur ? ' active' : '') + '" data-act="logweek" data-v="' + w.from + '">' + esc(w.label) + '</button>';
-    }).join('') + '</div>' +
-      '<div class="log-bar"><span class="log-range">' + esc(cur.range) + '</span><button class="log-copy" data-act="logcopy">Скопировать для встречи</button></div>' +
-      cur.blocks.map(function (b) {
-        return '<div class="section"><div class="section-head"><span>' + esc(b.title) + '</span><span class="n">' + b.items.length + '</span></div>' +
-          '<div class="list">' + b.items.map(function (e) { return logCard(e, b.key); }).join('') + '</div></div>';
-      }).join('');
+    var weeks = logWeeks(), cur = currentLogWeek(weeks);
+    renderLogTop(weeks, cur);
+    var copy = '<button class="log-copy" data-act="logcopy">Скопировать для встречи</button>';
+    if (!cur.count && !cur.report) return '<div class="empty"><b>За эту неделю записей нет</b>Напиши первую в поле выше или надиктуй Claude</div>';
+    var html = '<div class="log-bar"><span>' + cur.count + ' ' + plural(cur.count, 'запись', 'записи', 'записей') + '</span>' + copy + '</div>';
+    if (cur.report) {
+      html += '<div class="section"><div class="section-head"><span>К встрече</span></div><div class="list"><div class="log-report">' + esc(cur.report) + '</div>' +
+        (cur.fresh ? '<div class="log-fresh">После сборки добавлено: ' + cur.fresh + '. В текст это не вошло, попроси Claude собрать заново</div>' : '') + '</div></div>';
+    }
+    return html + cur.days.map(function (d) {
+      return '<div class="section"><div class="section-head"><span>' + esc(d.label) + '</span><span class="n">' + d.items.length + '</span></div>' +
+        '<div class="list">' + d.items.map(logCard).join('') + '</div></div>';
+    }).join('');
+  }
+
+  function addLog() {
+    var t = logSplit($('logText').value);
+    if (!t.what) { haptic('error'); $('logText').focus(); return; }
+    var date = $('logDate').value || logDefaultDate(curWeekFrom(), today());
+    var data = { date: date, type: logDraft.type, what: t.what, details: t.details, who: logDraft.type === 'Ждем' ? $('logWho').value.trim() : '' };
+    var kept = clone(logDraft), tmp = Object.assign({ row: 0, tmp: ++logTmp }, data);
+    state.log.push(tmp);
+    var monday = mondayOf(date);
+    state.logWeek = monday === mondayOf(today()) ? null : monday; // запись должна остаться на виду
+    // черновик в памяти телефона держим, пока сервер не подтвердит запись
+    logDraft = { text: '', type: LOG_TYPES[0], who: '', date: '' };
+    $('logText').value = ''; $('logWho').value = ''; autosize($('logText'));
+    haptic('success'); render();
+    api('logAdd', data).then(function (res) {
+      dropTmp(tmp.tmp);
+      if (!state.log.some(function (e) { return e.row === res.entry.row; })) state.log.push(res.entry);
+      saveLogDraft(); render(); saveCache();
+    }).catch(function (err) {
+      dropTmp(tmp.tmp);
+      if (!$('logText').value.trim()) { // возвращаем текст в поле, чтобы не набирать заново
+        logDraft = kept; $('logText').value = kept.text; $('logWho').value = kept.who; autosize($('logText')); saveLogDraft();
+      }
+      fail(err);
+    });
+  }
+  function dropTmp(n) { state.log = (state.log || []).filter(function (e) { return e.tmp !== n; }); }
+
+  function openLogEntry(e) {
+    if (!e || !e.row) { toast('Запись еще сохраняется, секунду'); return; }
+    logEdit = { entry: clone(e), type: logType(e) };
+    $('leText').value = logJoin(e); $('leWho').value = e.who; $('leDate').value = e.date;
+    $('leType').innerHTML = chipsHtml(LOG_TYPES, logEdit.type, 'v');
+    $('leSheet').hidden = false; $('leBackdrop').hidden = false; autosize($('leText'));
+    if (tg && tg.BackButton && inTelegram) tg.BackButton.show();
+    haptic('light');
+  }
+  function closeLogEntry(force) {
+    if (!logEdit) return;
+    var e = logEdit.entry, dirty = $('leText').value.trim() !== logJoin(e) || $('leWho').value.trim() !== e.who || $('leDate').value !== e.date;
+    if (!force && dirty) {
+      var ask = 'Выйти без сохранения?';
+      if (tg && tg.showConfirm && inTelegram) { tg.showConfirm(ask, function (ok) { if (ok) closeLogEntry(true); }); return; }
+      if (!window.confirm(ask)) return;
+    }
+    logEdit = null; $('leSheet').hidden = true; $('leBackdrop').hidden = true;
+    if (tg && tg.BackButton && inTelegram) tg.BackButton.hide();
+  }
+  /** Сразу показываем правку, при ошибке возвращаем как было */
+  function updateLog(prev, next) {
+    var put = function (e) { state.log = state.log.map(function (x) { return x.row === e.row ? e : x; }); };
+    put(next); render();
+    return api('logUpdate', Object.assign({ prev: prev }, next)).then(function (res) { put(res.entry); render(); saveCache(); return res.entry; })
+      .catch(function (err) { fail(err, function () { put(prev); }); return refresh().then(function () { throw err; }); });
+  }
+  function saveLogEntry() {
+    if (!logEdit) return;
+    var t = logSplit($('leText').value), prev = logEdit.entry;
+    if (!t.what) { haptic('error'); $('leText').focus(); return; }
+    var next = { row: prev.row, date: $('leDate').value, type: logEdit.type, what: t.what, details: t.details, who: $('leWho').value.trim() };
+    closeLogEntry(true);
+    if (['date', 'type', 'what', 'details', 'who'].every(function (k) { return next[k] === prev[k]; })) return;
+    haptic('success');
+    updateLog(prev, next).catch(function () { // не сохранилось: открываем снова с набранным текстом
+      var cur = state.log.filter(function (x) { return x.row === prev.row; })[0];
+      if (!cur || logEdit || form || state.tab !== 'log') return;
+      openLogEntry(cur); logEdit.type = next.type;
+      $('leText').value = logJoin(next); $('leWho').value = next.who; $('leDate').value = next.date; autosize($('leText'));
+      $('leType').innerHTML = chipsHtml(LOG_TYPES, next.type, 'v');
+    });
+  }
+  function removeLogEntry() {
+    if (!logEdit) return;
+    var prev = logEdit.entry; closeLogEntry(true); haptic('warning');
+    var saved = updateLog(prev, Object.assign({}, prev, logSplit(logJoin(prev)), { type: LOG_OFF }));
+    saved.catch(function () { });
+    toast('Запись убрана', { action: 'Вернуть', onAction: function () {
+      saved.then(function (cur) { return updateLog(cur, Object.assign({}, cur, { type: logType(prev) })); }).catch(function () { });
+    } });
+  }
+  function setupLog() {
+    var d = DEMO ? null : readJSON(DRAFT_KEY);
+    if (d && d.text) { logDraft = { text: String(d.text), type: LOG_TYPES.indexOf(d.type) >= 0 ? d.type : LOG_TYPES[0], who: String(d.who || ''), date: '' }; $('logText').value = logDraft.text; $('logWho').value = logDraft.who; }
+    $('logPrev').addEventListener('click', function () { stepLogWeek(-1); });
+    $('logNext').addEventListener('click', function () { stepLogWeek(1); });
+    $('logNow').addEventListener('click', function () { setLogWeek(mondayOf(today())); });
+    $('logWeek').addEventListener('change', function () { setLogWeek(this.value); });
+    $('logText').addEventListener('input', function () { logDraft.text = this.value; autosize(this); saveLogDraft(); });
+    $('logWho').addEventListener('input', function () { logDraft.who = this.value; saveLogDraft(); });
+    $('logDate').addEventListener('change', function () { logDraft.date = this.value; });
+    $('logAdd').addEventListener('click', addLog);
+    $('logType').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-v]'); if (!b) return;
+      logDraft.type = b.dataset.v; haptic('select'); renderLogForm(); saveLogDraft();
+      if (logDraft.type === 'Ждем' && $('logText').value.trim()) $('logWho').focus();
+    });
+    var submit = function (fn) { return function (e) { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); fn(); } }; };
+    $('logText').addEventListener('keydown', submit(addLog)); $('leText').addEventListener('keydown', submit(saveLogEntry));
+    $('leText').addEventListener('input', function () { autosize(this); });
+    $('leType').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-v]'); if (!b || !logEdit) return;
+      logEdit.type = b.dataset.v; haptic('select'); $('leType').innerHTML = chipsHtml(LOG_TYPES, logEdit.type, 'v');
+    });
+    $('leSave').addEventListener('click', saveLogEntry);
+    $('leRemove').addEventListener('click', removeLogEntry);
+    $('leBackdrop').addEventListener('click', function () { closeLogEntry(false); });
   }
   function copyText(text) {
     var legacy = function () {
@@ -511,9 +654,9 @@
   }
   function onLogClick(e) {
     var b = e.target.closest('[data-act]'); if (!b) return;
-    if (b.dataset.act === 'logweek') { state.logWeek = b.dataset.v; haptic('select'); render(); return; }
+    if (b.dataset.act === 'logopen') { var row = +b.dataset.row; openLogEntry(state.log.filter(function (x) { return row && x.row === row; })[0]); return; }
     if (b.dataset.act === 'logcopy') {
-      copyText(logWeekText(currentLogWeek(buildLogWeeks(state.log, today()))))
+      copyText(logWeekText(currentLogWeek(logWeeks())))
         .then(function () { haptic('success'); toast('Скопировано, можно вставлять'); }, function () { haptic('error'); toast('Не удалось скопировать', { error: true }); });
     }
   }
@@ -918,13 +1061,14 @@
       if (!$('cmdk').hidden) closeCmdk();
       else if (!$('stSheet').hidden) closeStatusSheet();
       else if (!$('achSheet').hidden) closeAchievement();
+      else if (logEdit) closeLogEntry(false);
       else if (form) closeForm(false);
       else if (state.sel) { state.sel = 0; paintSel(); }
       return;
     }
     var tag = (e.target && e.target.tagName) || '';
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (form || !$('cmdk').hidden || !$('achSheet').hidden || !$('stSheet').hidden || !state.meta) return;
+    if (form || logEdit || !$('cmdk').hidden || !$('achSheet').hidden || !$('stSheet').hidden || !state.meta) return;
     var code = e.code || '';
     if (e.repeat && /^(KeyD|KeyT|KeyW|Digit[1-4]|Enter)$/.test(code)) return;
     if (k === '/' || code === 'Slash') { e.preventDefault(); openCmdk(); return; }
@@ -1047,7 +1191,7 @@
     $('achNo').addEventListener('click', function () { closeAchievement(); haptic('light'); });
     $('achBackdrop').addEventListener('click', closeAchievement);
     document.addEventListener('keydown', onKey);
-    if (tg && tg.BackButton) tg.BackButton.onClick(function () { if (!$('achSheet').hidden) closeAchievement(); else closeForm(false); });
+    if (tg && tg.BackButton) tg.BackButton.onClick(function () { if (!$('achSheet').hidden) closeAchievement(); else if (logEdit) closeLogEntry(false); else closeForm(false); });
     document.addEventListener('visibilitychange', function () { if (!document.hidden && state.loaded && Date.now() - state.updatedAt > 60000) refresh(); });
   }
 
@@ -1063,9 +1207,9 @@
     refreshing = true;
     return api('bootstrap').then(function (data) {
       // не затираем задачи, которые еще сохраняются
-      var temps = state.tasks.filter(function (t) { return t.id < 0; });
+      var temps = state.tasks.filter(function (t) { return t.id < 0; }), logTemps = (state.log || []).filter(function (e) { return !e.row; });
       applyBootstrap(data);
-      state.tasks = state.tasks.concat(temps);
+      state.tasks = state.tasks.concat(temps); if (state.log) state.log = state.log.concat(logTemps);
       saveCache(); render(); handleDeepLink(true);
     }).catch(function (err) {
       state.error = err.code === 403 ? (err.message || 'Нет доступа') : (state.meta ? 'Не обновилось: ' + err.message + '. Показаны сохраненные данные.' : err.message);
@@ -1098,7 +1242,7 @@
     if (state.tab === 'week' || state.tab === 'month') { state.plan = state.tab; state.tab = 'plan'; }
     if (!TAB_TITLES[state.tab]) state.tab = 'today';
     applyTheme(); loadDoneLocal();
-    setupEvents(); setupSwipes(); setupBoard();
+    setupEvents(); setupSwipes(); setupBoard(); setupLog();
     if (!inTelegram && !DEMO) {
       state.error = 'Открой мини-апп из Telegram, через кнопку в боте.';
       render(); return;
@@ -1154,14 +1298,20 @@
         lg(0, 'Сделано', 'Задал уточняющие вопросы по сервису статистики', '', 'Коллега Б (техподдержка)'),
         lg(0, 'Ждем', 'Обратная связь по тесту целевых действий', 'Пока не выходит на связь', 'Партнер'),
         lg(0, 'План', 'Запустить тест на двух каналах', 'Бюджет согласован'),
-        lg(0, 'Заметка', 'На встрече обсудить доступы к статистике')
-      ];
+        lg(0, 'Заметка', 'На встрече обсудить доступы к статистике'),
+        lg(-7, 'К встрече', 'Буллиты к встрече', '• Собрал отчет по каналам за прошлый месяц: рост 4% к октябрю\n• Нашел причину просадки двух каналов: пауза в публикациях\n\nПлан:\n• Проверить расхождения в статистике')
+      ].map(function (e, i) { e.row = i + 2; return e; });
     }
     var find = function (id) { return demo.tasks.filter(function (t) { return t.id === id; })[0]; };
     var res;
     if (method === 'bootstrap') res = { meta: clone(demo.meta), tasks: clone(demo.tasks.filter(isOpen)), agent: clone(demo.agent), log: params.get('nolog') ? null : clone(demo.log) };
     else if (method === 'agentAnswer') { demo.agent.questions = demo.agent.questions.filter(function (q) { return q.row !== p.row; }); res = { ok: true }; }
     else if (method === 'agentSettings') { demo.agent.settings.forEach(function (st) { if (st.sphere === p.sphere) { if (p.model) st.model = p.model; if (p.active !== undefined) st.active = p.active; } }); res = { settings: clone(demo.agent.settings) }; }
+    else if (method === 'logAdd' || method === 'logUpdate') {
+      if (params.get('logfail')) return Promise.reject(Object.assign(new Error('Нет связи с сервером'), { code: 0 }));
+      var le = { row: method === 'logAdd' ? demo.log.length + 2 : p.row, date: p.date, type: p.type, what: p.what, details: p.details, who: p.who };
+      demo.log[le.row - 2] = le; res = { entry: clone(le) };
+    }
     else if (method === 'create') { var t = Object.assign({ id: demo.next++, created: td, status: 'Новая', waitSince: '', closed: '', achievement: '', source: 'Мини-апп' }, p); demo.tasks.push(t); res = { task: clone(t) }; }
     else {
       var x = find(p.id); if (!x) return Promise.reject(Object.assign(new Error('Задача не найдена'), { code: 400 }));

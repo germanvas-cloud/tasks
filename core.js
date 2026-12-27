@@ -274,42 +274,80 @@ var LOG_BLOCKS = [
   { key: 'note', type: 'заметка', title: 'Заметки' }
 ];
 
+var LOG_REPORT = 'к встрече', LOG_REMOVED = 'убрано';
+var LOG_WEEKS_BACK = 11;
+
 function mondayOf(ymd) { return ymdAdd(ymd, -((ymdWeekday(ymd) + 6) % 7)); }
 
+/** Блок записи: done | wait | plan | note. Незнакомый тип попадает в заметки, чтобы запись не терялась. */
+function logKey(e) {
+  var type = normalize(e.type).trim();
+  var b = LOG_BLOCKS.filter(function (x) { return x.type === type; })[0];
+  return b ? b.key : 'note';
+}
+
 /**
- * Записи итогов по неделям (пн-вс), свежая неделя первой, записи без даты в конце.
- * log: [{date, type, what, details, who}]. Незнакомый тип попадает в заметки, чтобы запись не терялась.
+ * Журнал по неделям (пн-вс), свежая неделя первой. Следующая, эта и LOG_WEEKS_BACK прошлых есть всегда, даже пустые:
+ * иначе выбирать не из чего. Более старые и будущие недели добавляются, если в них есть записи.
+ * log: [{date, type, what, details, who}] в порядке строк листа.
+ * Неделя: blocks (по статусам, для текста встречи), days (для журнала), report (буллиты, собранные к встрече), fresh (записей после сборки).
  */
 function buildLogWeeks(log, today) {
-  var byWeek = {}, thisMonday = mondayOf(today);
-  log.forEach(function (e) { var mon = e.date ? mondayOf(e.date) : ''; (byWeek[mon] = byWeek[mon] || []).push(e); });
-  return Object.keys(byWeek).sort().reverse().map(function (mon) {
-    var items = byWeek[mon].map(function (e, i) { return { e: e, i: i }; })
-      .sort(function (a, b) { return a.e.date < b.e.date ? -1 : a.e.date > b.e.date ? 1 : a.i - b.i; })
+  var byWeek = {}, reports = {}, seen = {}, thisMonday = mondayOf(today);
+  for (var k = -LOG_WEEKS_BACK; k <= 1; k++) seen[ymdAdd(thisMonday, 7 * k)] = 1;
+  log.forEach(function (e, i) {
+    var type = normalize(e.type).trim(), mon = e.date ? mondayOf(e.date) : '';
+    if (type === LOG_REMOVED) return;
+    seen[mon] = 1;
+    if (type === LOG_REPORT) reports[mon] = { i: i, text: e.details || e.what };
+    else (byWeek[mon] = byWeek[mon] || []).push({ e: e, i: i });
+  });
+  return Object.keys(seen).sort().reverse().map(function (mon) { // '' (без даты) уходит в конец
+
+    var rows = byWeek[mon] || [], rep = reports[mon];
+    var items = rows.slice().sort(function (a, b) { return a.e.date < b.e.date ? -1 : a.e.date > b.e.date ? 1 : a.i - b.i; })
       .map(function (x) { return x.e; });
-    var keyOf = function (e) {
-      var type = normalize(e.type).trim();
-      var b = LOG_BLOCKS.filter(function (x) { return x.type === type; })[0];
-      return b ? b.key : 'note';
-    };
     var blocks = LOG_BLOCKS.map(function (b) {
-      return { key: b.key, title: b.title, items: items.filter(function (e) { return keyOf(e) === b.key; }) };
+      return { key: b.key, title: b.title, items: items.filter(function (e) { return logKey(e) === b.key; }) };
     }).filter(function (b) { return b.items.length; });
-    if (!mon) return { from: '', to: '', label: 'Без даты', range: '', blocks: blocks };
-    var to = ymdAdd(mon, 6), range = ymdDM(mon) + ' - ' + ymdDM(to), n = ymdDiff(thisMonday, mon) / 7;
-    var label = n === 0 ? 'Эта неделя' : n === -1 ? 'Прошлая неделя' : n === 1 ? 'Следующая неделя' : range;
-    return { from: mon, to: to, label: label, range: range, blocks: blocks };
+    var days = [];
+    items.slice().reverse().forEach(function (e) {
+      var d = days[days.length - 1];
+      if (!d || d.ymd !== e.date) days.push(d = { ymd: e.date, label: e.date ? dayLabel(e.date, today) : 'Без даты', items: [] });
+      d.items.push(e);
+    });
+    var w = { from: mon, to: '', label: 'Без даты', range: '', count: items.length, blocks: blocks, days: days,
+      report: rep ? rep.text : '', fresh: rep ? rows.filter(function (x) { return x.i > rep.i; }).length : 0 };
+    if (!mon) return w;
+    var n = ymdDiff(thisMonday, mon) / 7;
+    w.to = ymdAdd(mon, 6); w.range = ymdDM(mon) + ' - ' + ymdDM(w.to);
+    w.label = n === 0 ? 'Эта неделя' : n === -1 ? 'Прошлая неделя' : n === 1 ? 'Следующая неделя' : w.range;
+    return w;
   });
 }
 
-/** Текст недели для встречи: блоки и буллиты "Что - кто. Детали" */
+/** Текст недели для встречи: собранные буллиты, а если их нет - записи блоками "Что - кто. Детали" */
 function logWeekText(week) {
+  if (week.report) return week.report;
   var head = week.range ? 'Итоги недели ' + week.range : 'Итоги без даты';
   return [head].concat(week.blocks.map(function (b) {
     return b.title + ':\n' + b.items.map(function (e) {
       return '• ' + e.what.replace(/\.+$/, '') + (e.who ? ' - ' + e.who : '') + (e.details ? '. ' + e.details : '');
     }).join('\n');
   })).join('\n\n');
+}
+
+/** Текст из одного поля: первая строка - что сделано, остальное - детали. И обратно. */
+function logSplit(text) {
+  var lines = String(text || '').trim().split('\n');
+  return { what: lines[0].trim(), details: lines.slice(1).join('\n').trim() };
+}
+function logJoin(e) { return e.what + (e.details ? '\n' + e.details : ''); }
+
+/** Дата новой записи: сегодня, для прошлой недели ее пятница, для будущей понедельник */
+function logDefaultDate(monday, today) {
+  var cur = mondayOf(today);
+  return !monday || monday === cur ? today : monday < cur ? ymdAdd(monday, 4) : monday;
 }
 
 /** Сводка для бота: "Просрочено 3, на сегодня 5, жду ответа 2" */
@@ -383,7 +421,8 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseDateRu: parseDateRu, detectProject: detectProject, ruleParse: ruleParse, ruleMatches: ruleMatches,
     isRoutine: isRoutine, ymdAdd: ymdAdd, ymdDiff: ymdDiff, ymdWeekday: ymdWeekday, nextWeekday: nextWeekday,
-    buildViews: buildViews, buildLogWeeks: buildLogWeeks, logWeekText: logWeekText, summaryLine: summaryLine, dayLabel: dayLabel, deadlineShort: deadlineShort,
+    buildViews: buildViews, buildLogWeeks: buildLogWeeks, logWeekText: logWeekText, logKey: logKey, logSplit: logSplit, logJoin: logJoin,
+    logDefaultDate: logDefaultDate, mondayOf: mondayOf, summaryLine: summaryLine, dayLabel: dayLabel, deadlineShort: deadlineShort,
     quickDates: quickDates, moveTarget: moveTarget, filterTasks: filterTasks, suggestAchievement: suggestAchievement,
     parseInitData: parseInitData, checkInitData: checkInitData, bytesToHex: bytesToHex, utf8Bytes: utf8Bytes
   };

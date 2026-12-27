@@ -264,18 +264,43 @@ select.input { background-image: linear-gradient(45deg, transparent 50%, var(--h
   .card-inner:hover, .kcard:hover { background: var(--hover); }
 }
 
-/* ---------- Вкладка Итоги ---------- */
-.log-weeks { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin: 4px -16px 0; padding: 0 16px; }
-.log-weeks::-webkit-scrollbar { display: none; }
-.log-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 0; }
-.log-range { font-size: 14px; color: var(--sub); font-variant-numeric: tabular-nums; }
-.log-copy { height: 36px; padding: 0 14px; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 14px; font-weight: 500; white-space: nowrap; }
-.log-copy:active { opacity: .7; }
-.log-row { padding: 11px 14px; }
+/* ---------- Вкладка Итоги: журнал недели ---------- */
+.log-top { padding: 4px 16px 0; }
+.log-nav { display: flex; align-items: center; gap: 6px; }
+.log-nav .icon-btn { flex: none; }
+.log-nav .icon-btn:disabled { opacity: .35; }
+.log-week { flex: 1; min-width: 0; height: 36px; padding: 0 30px 0 12px; border-radius: 10px; font-size: 14.5px; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.log-now { flex: none; height: 36px; padding: 0 6px; font-size: 13px; color: var(--hint); white-space: nowrap; }
+.log-now:hover { color: var(--text); }
+.log-form { margin-top: 10px; background: var(--card); border: 1px solid var(--line2); border-radius: var(--radius); padding: 4px 12px 10px; }
+.log-form:focus-within { border-color: var(--hint); }
+.log-input, .log-who { display: block; width: 100%; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 16px; line-height: 1.4; padding: 9px 0; outline: none; resize: none; }
+.log-input { min-height: 62px; }
+.log-who { border-top: 1px solid var(--line); font-size: 15px; }
+.log-input::placeholder, .log-who::placeholder { color: var(--hint); }
+.log-form-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.log-form .seg .chip { background: var(--chip); border-color: transparent; }
+.log-form .seg .chip.active { background: var(--accent); }
+.log-form-end { display: flex; align-items: center; gap: 8px; flex: 1; justify-content: flex-end; }
+.log-date { height: 36px; min-width: 0; border: 0; border-radius: 10px; background: var(--chip); color: var(--sub); font: inherit; font-size: 14px; padding: 0 10px; outline: none; color-scheme: inherit; }
+.log-add, .log-copy { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; font-weight: 500; white-space: nowrap; }
+.log-add { background: var(--accent); color: var(--accent-text); }
+.log-copy { background: var(--chip); color: var(--text); }
+.log-add:active, .log-copy:active { opacity: .7; }
+.log-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0 0; font-size: 13.5px; color: var(--hint); }
+.log-report { padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.log-fresh { padding: 9px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--amber); }
+.log-row { display: block; width: 100%; text-align: left; padding: 11px 14px; }
 .log-row + .log-row { border-top: 1px solid var(--line); }
+.log-row.pending { opacity: .6; }
 .log-row .title, .log-det { overflow-wrap: anywhere; }
 .log-det { margin-top: 4px; font-size: 13.5px; line-height: 1.4; color: var(--sub); white-space: pre-wrap; }
 .log-row .meta { margin-top: 6px; }
+.le-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.le-row > div { min-width: 0; }
+.le-row .input { height: 46px; }
+.le-remove { color: var(--red); }
+@media (hover: hover) { .log-row:hover { background: var(--hover); } }
 
 /* ---------- Вкладка Claude ---------- */
 .c-task .card-inner { padding: 12px 14px; }
@@ -354,6 +379,10 @@ select.input { background-image: linear-gradient(45deg, transparent 50%, var(--h
   .chips-sub { padding: 0 28px; margin-top: 10px; }
   .content { padding: 18px 28px 48px; max-width: 880px; width: 100%; }
   .content.wide { max-width: none; }
+  .log-top { padding: 18px 28px 0; max-width: 880px; width: 100%; }
+  .log-top:not([hidden]) + .content { padding-top: 0; }
+  .log-week { flex: 0 1 300px; }
+  .log-input { font-size: 15px; }
 
   .card-inner { padding: 10px 14px; align-items: center; }
   .card-body { align-items: center; }
@@ -386,4 +415,4 @@ select.input { background-image: linear-gradient(45deg, transparent 50%, var(--h
 @media (max-width: 899px) {
   .tg .link-btn#editClose { visibility: hidden; }
 }
-@media (max-width: 899px) { .kcard { -webkit-user-drag: none; } }
+@media (max-width: 899px) { .kcard { -webkit-user-drag: none; } .log-now { display: none; } }

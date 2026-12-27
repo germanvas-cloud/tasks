@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://script.googleusercontent.com">
   <script>try { if ((JSON.parse(localStorage.getItem('tasks.ui.v1') || '{}') || {}).theme === 'light') document.documentElement.className = 'light'; } catch (e) { }</script>
   <script src="https://telegram.org/js/telegram-web-app.js?59"></script>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
   <div id="shell">
@@ -58,6 +58,27 @@
         <div class="chips" id="sphereChips" role="tablist" aria-label="Сфера"></div>
         <div class="chips chips-sub" id="projectChips" role="tablist" aria-label="Проект" hidden></div>
       </header>
+
+      <!-- Журнал: выбор недели и новая запись. Вне #content, чтобы обновление списка не сбивало набор текста -->
+      <section class="log-top" id="logTop" hidden>
+        <div class="log-nav">
+          <button class="icon-btn" id="logPrev" aria-label="Неделя назад"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg></button>
+          <select class="input log-week" id="logWeek" aria-label="Неделя"></select>
+          <button class="icon-btn" id="logNext" aria-label="Неделя вперед"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5L16 12l-6.5 6.5"/></svg></button>
+          <button class="log-now" id="logNow" hidden>К этой неделе</button>
+        </div>
+        <div class="log-form">
+          <textarea id="logText" class="log-input" rows="2" placeholder="Что сделал? Пиши как есть, в буллиты соберем потом" aria-label="Новая запись в журнал"></textarea>
+          <input id="logWho" class="log-who" autocomplete="off" placeholder="Кого ждем" aria-label="Кого ждем" hidden>
+          <div class="log-form-foot">
+            <div class="seg" id="logType" role="group" aria-label="Статус записи"></div>
+            <div class="log-form-end">
+              <input id="logDate" class="log-date" type="date" aria-label="Дата записи">
+              <button class="log-add" id="logAdd">Добавить</button>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <main id="content" class="content" aria-live="polite"></main>
     </div>
@@ -163,6 +184,29 @@
     </div>
   </section>
 
+  <!-- Запись журнала: правка и статус -->
+  <div class="sheet-backdrop" id="leBackdrop" hidden></div>
+  <section class="sheet" id="leSheet" hidden role="dialog" aria-modal="true" aria-labelledby="leHead">
+    <div class="sheet-grip"></div>
+    <div class="sheet-head" id="leHead">Запись в журнале</div>
+    <div class="field">
+      <label class="label" for="leText">Текст</label>
+      <textarea id="leText" class="input textarea" rows="3"></textarea>
+    </div>
+    <div class="field">
+      <div class="label">Статус</div>
+      <div class="seg" id="leType"></div>
+    </div>
+    <div class="field le-row">
+      <div><label class="label" for="leWho">Кто / кого ждем</label><input id="leWho" class="input" autocomplete="off" placeholder="Необязательно"></div>
+      <div><label class="label" for="leDate">Дата</label><input id="leDate" class="input" type="date"></div>
+    </div>
+    <div class="sheet-actions">
+      <button class="ghost-btn le-remove" id="leRemove">Убрать</button>
+      <button class="primary-btn" id="leSave">Сохранить</button>
+    </div>
+  </section>
+
   <!-- Поиск и команды (⌘K) -->
   <div class="cmdk-backdrop" id="cmdkBackdrop" hidden></div>
   <section class="cmdk" id="cmdk" hidden role="dialog" aria-modal="true" aria-label="Поиск и команды">
@@ -172,7 +216,7 @@
 
   <div class="toast" id="toast" hidden role="status"><span id="toastText"></span><button class="toast-btn" id="toastBtn" hidden></button></div>
 
-  <script src="core.js?v=4"></script>
-  <script src="app.js?v=7"></script>
+  <script src="core.js?v=5"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>
